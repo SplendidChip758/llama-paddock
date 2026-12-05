@@ -83,7 +83,7 @@ export async function fetchAgent() {
   const base = `https://github.com/${REPO}/releases/download/${tag}`;
   const sums = (await download(`${base}/SHA256SUMS`).catch(() => apiAsset(tag, "SHA256SUMS")))?.toString();
   if (!sums) throw new Error(`${tag} has no SHA256SUMS`);
-  const listed = (name) => new RegExp(`^([0-9a-f]{64}) +\\*?${name.replace(/[.]/g, "\\.")}$`, "m").exec(sums)?.[1];
+  const listed = (name) => new RegExp(`^([0-9a-f]{64}) +\\*?${name.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}$`, "m").exec(sums)?.[1];
   const want = listed("llama-paddock-agent/paddock-agent.mjs") ?? listed("paddock-agent-linux.mjs");
   if (!want) throw new Error(`${tag}'s SHA256SUMS doesn't list the agent`);
   let agent = await download(`https://raw.githubusercontent.com/${REPO}/${tag}/linux/paddock-agent.mjs`).catch(() => null);

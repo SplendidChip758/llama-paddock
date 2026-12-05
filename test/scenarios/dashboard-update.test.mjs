@@ -77,7 +77,7 @@ test("newer releases on the install's channel are offered with their notes, newe
 test("an admin's update request goes to the updater, once, for the newest release only", async () => {
   const stale = await c.post("/api/dashboard-update", { version: NEWER[1] });
   assert.equal(stale.status, 409);
-  assert.match(stale.data.detail, new RegExp(LATEST.replace(/\./g, "\\.")));
+  assert.ok(stale.data.detail.includes(LATEST), stale.data.detail);
   assert.equal(fs.existsSync(request), false);
 
   const r = await c.post("/api/dashboard-update", { version: LATEST });
