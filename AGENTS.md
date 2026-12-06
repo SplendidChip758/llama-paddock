@@ -79,7 +79,7 @@ The website's roadmap page is built from these issues and the project: each mile
 - **Titles are shown as they are:** short and user-facing, no type prefix (`Long-range metric charts`, not `feat: long-range charts`).
 - **New planned work:** create the issue and add it to the project, then set its Status. Add a bullet to the milestone's section in ROADMAP.md if users would look for the feature.
   ```bash
-  gh issue create --label enhancement,roadmap --milestone "M5: Updates (→ 1.0)" --title "<title>" --body-file <file>
+  gh issue create --label enhancement,roadmap --milestone "M7: Routing gateway (→ 1.0)" --title "<title>" --body-file <file>
   gh project item-add 6 --owner SplendidChip758 --url <issue URL>
   ```
 - **Setting Status by command** (these IDs don't change):
@@ -91,7 +91,7 @@ The website's roadmap page is built from these issues and the project: each mile
   # options: Todo f75ad846 · In Progress 47fc9ee4 · In Review 84dbe197 (Done is set by closing the issue)
   ```
 - **The site parses ROADMAP.md**, so keep its formats:
-  - the milestone table, one row per milestone in order: `| M5 | [Updates](#m5-updates--10) | Theme | Version |`
+  - the milestone table, one row per milestone in order: `| M7 | [Routing gateway](#m7-routing-gateway--10) | Theme | Version |`
   - one `## M5: Name` section per milestone (and `## Later`), with features as `- **Name.** text` and a `**Done when:** …` line
   - GitHub milestone titles start with the same code (`M5: …`), or are exactly `Later`. A new milestone needs all three: the GitHub milestone, the table row and the section.
 
@@ -99,7 +99,7 @@ Small fixes and docs don't need an issue.
 
 ### Choosing what to work on
 
-Milestone numbers aren't a queue. Follow ROADMAP.md's **Delivery order**: finish M1, then M3 alerts and diagnostics, then the M4 core (users, scoped tokens, audit log) before M5's update controls. The whole M2 workbench is also required for 1.0 and can be built alongside. [#34](https://github.com/SplendidChip758/llama-paddock/issues/34) holds the 1.0 release checklist. Work that the checklist names comes before items marked as not blocking 1.0 (M4's wall display, PWA and themes, M5's Ollama updater, M6 to M8).
+Milestone numbers aren't a queue. Follow ROADMAP.md's **Delivery order**: M1 to M5 shipped by 0.10; before 1.0 come the M7 core gateway, then M6's platforms, then local backends and providers together, then shared PCs and gateway optimization. M6 and M7 can overlap. [#34](https://github.com/SplendidChip758/llama-paddock/issues/34) holds the 1.0 release checklist. Work that the checklist names comes before items marked as not blocking 1.0 (accessibility, M8 to M13).
 
 ## Code conventions
 

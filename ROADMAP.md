@@ -12,9 +12,9 @@ llama-paddock is the control plane for inference hardware you own. Gateways rout
 | M2 | [Model workbench](#m2-model-workbench) | Find, size, create and benchmark models | 0.x |
 | M3 | [Alerts & diagnostics](#m3-alerts--diagnostics) | Find out when something breaks, and why | 0.x |
 | M4 | [Access & displays](#m4-access--displays) | Users, scoped tokens, audit log and themes | 0.x |
-| M5 | [Updates](#m5-updates--10) | Tested upgrades, backup and recovery | ends with **1.0** |
-| M6 | [Platforms](#m6-platforms) | Agent platforms, local inference backends, GPU topology, shared PCs | 1.x |
-| M7 | [Routing gateway](#m7-routing-gateway) | Transparent fleet gateway, providers and optimization | core 1.x; see Versioning |
+| M5 | [Updates](#m5-updates) | Tested upgrades, backup and recovery | 0.x |
+| M6 | [Platforms](#m6-platforms) | Agent platforms, local inference backends, GPU topology, shared PCs | 0.x |
+| M7 | [Routing gateway](#m7-routing-gateway--10) | Transparent fleet gateway, providers and optimization | ends with **1.0** |
 | M8 | [Fleet operations](#m8-fleet-operations) | Run many hosts as one, including their power and Ollama versions | 1.x |
 | M9 | [Hardware-aware routing](#m9-hardware-aware-routing) | Route on real GPU state, cost and measured quality; learn from outcomes | 1.x; cloud tiers follow M7 providers |
 | M10 | [Managed runtimes](#m10-managed-runtimes) | Start, configure and stop runtimes from the dashboard, single-host multi-GPU | 1.x, optional |
@@ -30,48 +30,54 @@ This is the milestone scope, not a list of features already available. Some item
 Versions are cut by semantic-release from commit messages, so a milestone usually ships across several releases. A version number isn't a milestone reward. It tells users what an upgrade will cost them.
 
 - **0.x (now).** Anything may change. Breaking changes only bump the minor version.
-- **1.0** follows the M5 core and the release checklist below. It promises that supported stable upgrades within 1.x preserve configuration, data and API compatibility without hand-editing files or repairing migrations. Starting an update, running the documented Docker update command, or approving an update is still a normal operator action.
-- **1.0 finishes every 0.x milestone.** M1 to M5 are complete when 1.0 ships; nothing in them is deferred. Work that builds on them afterwards has its own milestone: M11 builds on the M2 workbench, M12 on M3 diagnostics, M13 on M4 access, and Ollama updates are part of M8 fleet operations.
-- **After 1.0**, new features are minor releases, however big they are. Platforms (M6), the gateway (M7), fleet operations (M8), routing (M9), managed runtimes (M10), the quality lab (M11), advanced diagnostics (M12) and displays (M13) are additions, so they ship as 1.x. They don't depend on each other in a strict order, so work on them can overlap.
+- **1.0** follows M7 and the release checklist below. It promises that supported stable upgrades within 1.x preserve configuration, data and API compatibility without hand-editing files or repairing migrations. Starting an update, running the documented Docker update command, or approving an update is still a normal operator action.
+- **1.0 finishes every 0.x milestone.** M1 to M7 are complete when 1.0 ships; nothing in them is deferred. Platforms (M6) and the gateway (M7) are in 0.x so that the host, backend and provider model, and the gateway's API, settle before the upgrade promise covers them. Work that builds on them afterwards has its own milestone: M11 builds on the M2 workbench, M12 on M3 diagnostics, M13 on M4 access, and Ollama updates are part of M8 fleet operations.
+- **After 1.0**, new features are minor releases, however big they are. Fleet operations (M8), routing (M9), managed runtimes (M10), the quality lab (M11), advanced diagnostics (M12) and displays (M13) are additions, so they ship as 1.x. They don't depend on each other in a strict order, so work on them can overlap.
 - **The major version goes up (2.0, 3.0, …)** when an upgrade breaks the supported compatibility contract, for example:
   - the dashboard can no longer talk to agents from the previous major, and they can't update themselves
   - a config key, env var or `/api` endpoint is removed or changes meaning
   - the data directory can't be migrated automatically
   - a platform or the minimum Node.js version is dropped
-- **A likely 2.0:** routing to other providers (see [M7](#m7-routing-gateway)). If "hosts" become general "providers" in the config and API, that change would be breaking. Prefer adding remote providers alongside hosts so it doesn't. M9's cloud tiers inherit whatever #27 decides; M9's local scope is additive 1.x.
+- **Providers before 1.0:** routing to other providers (see [M7](#m7-routing-gateway--10)) may turn "hosts" into general "providers" in the config and API. Doing it in 0.x keeps that change out of 2.0. Prefer adding remote providers alongside hosts anyway, so 0.x upgrades stay simple. M9's cloud tiers inherit whatever #27 decides; M9's local scope is additive 1.x.
 
 ### What 1.0.0 contains
 
-1.0.0 is a promise about upgrades, not a feature count. It ships when the items below are done and the checklist passes. Nothing is added to this list from here on; new ideas go to 1.x.
+1.0.0 is a promise about upgrades, not a feature count. It ships when M1 to M7 are done and the checklist passes. Platforms and the gateway were added to it in December 2026, after the update work in 0.10.0, so that they settle in 0.x. Nothing more is added; new ideas go to 1.x.
 
-**Already shipped in 0.9 and counted toward 1.0.0:** persistent history and events, agent TLS and Ollama proxy keys, Prometheus endpoint, version display, long-range charts (M1); library browsing, model create and copy, fit estimates, test prompt panel, saved benchmarks, fits-on-GPU filter (M2); alert rules, channels, history and uptime, GPU check, context and reload warnings, request log, security checks (M3 core); users and roles, scoped API tokens, audit log (M4 core).
+**Already shipped and counted toward 1.0.0:** persistent history and events, agent TLS and Ollama proxy keys, Prometheus endpoint, version display, long-range charts (M1); library browsing, model create and copy, fit estimates, test prompt panel, saved benchmarks, fits-on-GPU filter (M2); alert rules, channels, history and uptime, GPU check, context and reload warnings, request log, security checks (M3 core); users and roles, scoped API tokens, audit log (M4 core); the agents' own repositories and protocol, agent and dashboard updates with rollback, backup and restore (M5, in 0.10).
 
 **Still open and required for 1.0.0:**
 
 | Issue | What | Why it gates |
 |---|---|---|
-| [#82](https://github.com/SplendidChip758/llama-paddock/issues/82) | Simulated host and agent in CI | Every later gate check runs on it |
-| [#59](https://github.com/SplendidChip758/llama-paddock/issues/59) | Agents in their own repository with a protocol version and independent releases | Agent updates pull from its releases |
-| [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) | Windows agent as a Windows service in C#, alongside the Ollama tray app, with its tray app as the session helper | A supported Windows install the upgrade promise can cover |
-| [#15](https://github.com/SplendidChip758/llama-paddock/issues/15) | Agent versions and agent updates from the dashboard, with verified assets and recovery | Upgrade promise |
-| [#87](https://github.com/SplendidChip758/llama-paddock/issues/87) | Backup and restore: config export, full pre-update backup, CLI restore | Recovery promise |
-| [#48](https://github.com/SplendidChip758/llama-paddock/issues/48) | Dashboard update from the UI and the documented Docker path | Upgrade promise |
+| [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) | Windows service: the real-PC test | A supported Windows install the upgrade promise can cover |
+| M6 | [Platforms](#m6-platforms): Windows headless and tray, shared PCs, WSL, Docker Ollama, AMD, macOS, local backends, GPU topology | Every supported platform and backend is in the promise from the start |
+| M7 | [Routing gateway](#m7-routing-gateway--10): the gateway API, catalog, balancing, rules, keys, providers and optimization | The gateway's API and the provider model are covered by the promise |
 | [#34](https://github.com/SplendidChip758/llama-paddock/issues/34) | Run the checklist, record the evidence, make the deliberate semantic-release change | The gate itself |
 
-**Explicitly not in 1.0.0:** anything in M6 to M13, including the Ollama updater (#74, now M8), accessibility (#86, now Later), the wall display and PWA (#11 and #12, now M13), the Windows headless mode (#148) and the rest of the tray app (#35) and the quality lab (M11).
+**Explicitly not in 1.0.0:** anything in M8 to M13, including the Ollama updater (#74, M8), the gateway's wake-host hold (#166, which needs M8's sleep and wake), accessibility (#86, now Later), the wall display and PWA (#11 and #12, M13) and the quality lab (M11).
 
 ### Delivery order
 
-Through 1.0.0: #82, then #59 and #18 together, then #15 and #87 together, then #48, then #34. #18 runs behind the others: its C# rewrite and Windows agent updates (#15's Windows half) are the last items before #34. Nothing else merges ahead of these unless it is a fix.
+Done in 0.10: #82, #59, #15, #87 and #48. #18 waits only for its real-PC test.
 
-After 1.0.0, in slices, each gated by evidence before the next widens scope:
+Through 1.0.0, in slices, each gated by evidence before the next widens scope:
 
-1. **Existing-fleet workflow.** M12 advanced diagnostics (GPU hardware health, slow-request explanation), the M6 Windows service full features, shared-PC mode and Docker Ollama, M8 maintenance mode, power profiles, sleep and wake, settings and model comparison, integration recipes. A pilot user can find and fix a recurring problem without scripts.
-2. **Practical gateway.** M7 core with warm preference, bounded queues, locality, request IDs and the feedback endpoint. Fault tests prove safe cancellation and failover.
-3. **Measured effectiveness.** M11 model quality lab: task suites, outcome feedback, bounded configuration tuning, saved profiles with rollback. A real task gets measurably better.
-4. **Hardware-aware routing.** M9 core: registry, profiles, scheduler, policies, budgets, cost and energy, traces. Then learned routing from the outcome data.
-5. **Broader operations.** More M6 backends, M10 single-host multi-GPU, M13 displays.
-6. **Optional systems.** Cross-node sharding, a GPU provisioner, the simulator, agent orchestration: each justified on its own, from Later.
+1. **Practical gateway.** M7 core: the OpenAI-compatible API (#22), catalog and aliases (#23), balancing and failover (#24), client keys (#26), rules and groups (#25), request IDs and feedback (#163), service classes (#164), real-client fixtures (#167), then pull on demand (#165). Fault tests prove safe cancellation and failover.
+2. **Platforms people ask for.** Docker Ollama (#88), WSL (#19), the Windows tray (#35) and headless mode (#148), then AMD (#20) and macOS (#21).
+3. **Backends and providers.** Local backends (#117) and the gateway's providers (#27) together, sharing backend identities and capabilities. Then GPU topology, per-GPU placement and the compatibility matrix (#160 to #162).
+4. **Shared PCs and optimization.** Shared-PC mode (#149), then gateway optimization (#36).
+5. **1.0.** #34's checklist, then the deliberate semantic-release change.
+
+M6 and M7 can overlap; nothing else merges ahead of them unless it is a fix.
+
+After 1.0.0:
+
+1. **Existing-fleet workflow.** M12 advanced diagnostics (GPU hardware health, slow-request explanation), M8 maintenance mode, power profiles, sleep and wake (then the gateway's wake-host hold, #166), settings and model comparison, integration recipes. A pilot user can find and fix a recurring problem without scripts.
+2. **Measured effectiveness.** M11 model quality lab: task suites, outcome feedback, bounded configuration tuning, saved profiles with rollback. A real task gets measurably better.
+3. **Hardware-aware routing.** M9 core: registry, profiles, scheduler, policies, budgets, cost and energy, traces. Then learned routing from the outcome data.
+4. **Broader operations.** M10 single-host multi-GPU, M13 displays.
+5. **Optional systems.** Cross-node sharding, a GPU provisioner, the simulator, agent orchestration: each justified on its own, from Later.
 
 ### 1.0 release checklist
 
@@ -86,6 +92,8 @@ This is the release gate; [#34](https://github.com/SplendidChip758/llama-paddock
 - Supported stable upgrade paths and platform exceptions are documented. Automatic migrations, config/env compatibility and a documented stable `/api` are verified by CI starting from the latest stable 0.x release before 1.0. Subsequent 1.x releases test their supported stable predecessors.
 - Agent updates and installer-based dashboard updates verify release assets, preserve credentials, and recover from interrupted or failed updates. Docker upgrades use the documented image-update command and are tested too.
 - Configuration export/import and a consistent full pre-update backup are distinct and tested. Restoration recovers configuration, credentials and the database with a compatible application version, including when the UI is unavailable.
+- M6's done-when checks pass: the published OS/runtime/GPU matrix and backend matrix are tested, and unsupported metrics and actions are marked. Each supported platform installs, updates and recovers through the paths above.
+- M7's done-when checks pass, including the follow-ups: permitted provider routes are verified, and optimization reports its quality and overhead. The gateway's API and client keys are part of the documented stable `/api`.
 - Stable/prerelease channels are explicit; prerelease downgrades are outside the stable-upgrade promise. The deliberate 1.0 semantic-release change lands only after these checks pass.
 
 ## M1: Foundations
@@ -143,22 +151,20 @@ Users, scoped tokens, audit records and themes, all before 1.0. The wall display
 
 **Done when:** a viewer account can't change anything, a script can read the fleet with a viewer token, and each user can pick or build their own color theme.
 
-## M5: Updates → 1.0
+## M5: Updates
 
-Safe upgrades and recovery on supported installations. The 1.0 checklist above is the release gate. Updating Ollama itself is fleet work and lives in M8.
+Safe upgrades and recovery on supported installations, shipped in 0.10. Updating Ollama itself is fleet work and lives in M8.
 
 - **Agent repository.** Move agents to their own repo with independent releases. Report a protocol version and capabilities so compatibility does not rely on comparing agent and dashboard version numbers. Document the supported range and test mixed-version fleets and upgrade order. Required before agent updates, so part of 1.0.
 - **Windows service (base).** The Windows agent is rewritten in C# (.NET Worker Service) and runs as a Windows service from boot, with no Node.js to install. It runs alongside the Ollama tray app, as the Linux agent runs alongside `ollama.service`: Ollama is left as it is and updates itself. The agent's own tray app starts at sign-in and is the session helper that restarts Ollama and applies its user environment variables. A setup program installs, upgrades and uninstalls it; logs are in a known place; the token and TLS identity survive updates, and the move from the scheduled task is tested. Windows agents update from the dashboard like Linux ones. Tracked as [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) and part of 1.0.
 - **Agent updates.** Offer compatible releases on the selected stable/prerelease channel. Verify release assets against `SHA256SUMS`, preserve tokens and TLS identity, replace atomically, check health and provide a tested recovery path. Show per-host outcomes, allow staged rollouts and stop a bulk rollout when its health checks fail.
 - **Dashboard updates.** Check for a compatible newer release on the install's channel and show release notes. Installer installs use an admin-only, narrowly scoped privileged updater, a consistent full backup and post-update health checks. Docker installs show the image-update command; test that path and document its backup/restore steps. Do not promise one-click updates for unsupported installation methods.
 - **Backup and restore.** Provide an encrypted configuration export for moving hosts, credentials, settings and users to a new install. Separately take a consistent full pre-update backup, including the database/history and required config/auth files, with schema/application versions. A config-only export is not an update rollback. Test restoration with the matching application version and provide a CLI recovery path when the UI is unavailable.
-- **Prepare 1.0.** Verify the release checklist above and record the results in [#34](https://github.com/SplendidChip758/llama-paddock/issues/34), then make the deliberate semantic-release change.
-
-**Done when:** the core agent/dashboard upgrade and recovery paths pass the 1.0 checklist, including the documented Docker command path and restoration to a fresh install. Then 1.0 is tagged.
+**Done when:** the core agent/dashboard upgrade and recovery paths pass their items in the 1.0 checklist, including the documented Docker command path and restoration to a fresh install.
 
 ## M6: Platforms
 
-The Windows service base ships before 1.0 as part of M5; everything here is 1.x. For inference backends: one adapter contract, then one additional backend end to end, then others by demand. Read-only support is a valid first tier.
+The Windows service base shipped in M5; everything here is also required for 1.0, so new platforms and backends join the upgrade promise from the start. For inference backends: one adapter contract, then one additional backend end to end, then others by demand. Read-only support is a valid first tier.
 
 - **Windows headless mode.** For PCs nobody signs into, an opt-in mode in which the service runs `ollama serve` itself instead of the tray app: Ollama updates without clashing, access to the models folder, cloud model sign-in, and environment editing in both modes. Tracked as [#148](https://github.com/SplendidChip758/llama-paddock/issues/148).
 - **Windows tray app, full menu.** Its base (status and session helper) ships in M5. Here: a menu to open the dashboard, restart Ollama, open logs or copy the token, and notifications when Ollama crashes or the agent updates.
@@ -174,9 +180,9 @@ The Windows service base ships before 1.0 as part of M5; everything here is 1.x.
 
 **Done when:** Linux, Windows (service + tray), WSL, Docker and macOS each have tested supported combinations in a published OS/runtime/GPU matrix, including NVIDIA, AMD and Apple support where applicable. Supported combinations report available metrics and management actions, and unsupported metrics/actions are clearly marked. Windows service/tray migration and Docker's read-only environment behavior are tested; full stats are not promised on every hardware/OS combination. For local inference backends, verify service health, supported actions and missing telemetry against the published backend matrix. A gaming PC joins the fleet, drops out automatically when its owner sits down and tells them what is loaded; a two-GPU host shows per-GPU placement; a known-incompatible runtime/GPU pair is flagged before use.
 
-## M7: Routing gateway
+## M7: Routing gateway → 1.0
 
-The dashboard becomes the single entry point for the whole fleet. The first release is transparent routing with reliable streaming and access controls; provider support and optimization follow within M7. Choosing the model from the request itself is M9.
+The dashboard becomes the single entry point for the whole fleet. The first release is transparent routing with reliable streaming and access controls; provider support and optimization follow within M7. Choosing the model from the request itself is M9. M7 is the last milestone before 1.0: the 1.0 checklist above is the release gate.
 
 - **OpenAI-compatible API.** `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` and `/v1/models` on the dashboard, with streaming, forwarded to Ollama's OpenAI-compatible endpoints.
 - **Fleet model catalog.** `/v1/models` lists every model available anywhere in the fleet, with optional aliases (e.g. `fast` → `qwen3:8b`).
@@ -187,15 +193,15 @@ The dashboard becomes the single entry point for the whole fleet. The first rele
 - **Request identity and feedback.** Every gateway response carries a request ID. A feedback endpoint accepts an outcome for that ID (accepted, rejected, tests passed, retried), scoped to the key that made the request, metadata only. This is the signal M2's task suites and M9's learning consume.
 - **Service classes.** Interactive, normal and background requests, with bounded per-class queues and simple fair share per key, so background agents never starve a chat. Delaying a start is supported; mid-token preemption is not claimed for any backend until measured.
 - **Pull on demand.** Opt-in per alias: a request for a catalog model loaded nowhere pulls it on the host with the most headroom under a size limit, with a visible "pulling" state, then serves it.
-- **Wake-host hold.** If the only eligible host is asleep (M8), hold the request with a visible "waking host" state and a bounded wait instead of failing.
 - **Real-client fixtures.** CI tests tool calls, JSON schemas, streaming events, cancellation and errors with selected real clients, and the docs publish a client support matrix.
 
 ### After the core gateway ships
 
-- **Other providers in the gateway.** [#27](https://github.com/SplendidChip758/llama-paddock/issues/27) routes to OpenAI-compatible services (OpenAI, OpenRouter, vLLM, llama.cpp server, LM Studio and Unsloth's local inference API) and the Anthropic API next to Ollama. Connect directly to Unsloth's [documented API](https://unsloth.ai/docs/basics/api) with its base URL and API key, starting with chat completions, streaming and supported tool calls. Verify backend/version/model capabilities instead of assuming every endpoint is supported; test authentication, unavailable models, cancellation and pre-response failover. Local-to-cloud fallback is opt-in and must respect local-only routes, including when an upstream can itself forward to cloud services. Reuse backend identities/capabilities from #117 where available. This is a likely 2.0 if it changes the supported host configuration or API contract; additive integrations can ship in 1.x.
+- **Other providers in the gateway.** [#27](https://github.com/SplendidChip758/llama-paddock/issues/27) routes to OpenAI-compatible services (OpenAI, OpenRouter, vLLM, llama.cpp server, LM Studio and Unsloth's local inference API) and the Anthropic API next to Ollama. Connect directly to Unsloth's [documented API](https://unsloth.ai/docs/basics/api) with its base URL and API key, starting with chat completions, streaming and supported tool calls. Verify backend/version/model capabilities instead of assuming every endpoint is supported; test authentication, unavailable models, cancellation and pre-response failover. Local-to-cloud fallback is opt-in and must respect local-only routes, including when an upstream can itself forward to cloud services. Reuse backend identities/capabilities from #117 where available. Any change to the host configuration or API contract it needs lands in 0.x, before the upgrade promise.
 - **Gateway optimization.** After the core gateway ships, [#36](https://github.com/SplendidChip758/llama-paddock/issues/36) can add opt-in prompt compression, response caching and routing affinity independently. Compression must preserve tool-call structure and pass task-quality checks; report end-to-end latency and compression cost as well as tokens saved. Cache keys must isolate users/permissions and include model identity and request settings, with invalidation rules. Treat affinity as best effort, not guaranteed upstream KV-cache reuse.
+- **Prepare 1.0.** Once M6 and M7 are done, verify the release checklist above and record the results in [#34](https://github.com/SplendidChip758/llama-paddock/issues/34), then make the deliberate semantic-release change.
 
-**Done when:** an authenticated app can discover and use its permitted fleet models; requests distribute within configured limits; pre-response failures can fail over; mid-stream failures do not trigger replay; and cancellation releases upstream work and capacity. An app can report an outcome for a request, a background job cannot starve interactive traffic, and the client fixtures pass. These checks gate the core release. For the follow-ups, verify permitted provider routes and measure optimization quality and overhead.
+**Done when:** an authenticated app can discover and use its permitted fleet models; requests distribute within configured limits; pre-response failures can fail over; mid-stream failures do not trigger replay; and cancellation releases upstream work and capacity. An app can report an outcome for a request, a background job cannot starve interactive traffic, and the client fixtures pass. These checks gate the core release. For the follow-ups, verify permitted provider routes and measure optimization quality and overhead. All of it passes before 1.0.
 
 ## M8: Fleet operations
 
@@ -214,6 +220,7 @@ Day-to-day work across many hosts: adding them, keeping them alike, and keeping 
 - **Usage-learned warm loading.** From M1 load events and gateway usage, learn which models are used when and where ("every weekday 09:00 on host A"). Recommend keep-alive and preload schedules with the trade-off shown: idle GPU power versus reload latency. Recommendation-only first; opt-in apply with cooldowns. Pins, schedules, shared-PC availability and in-flight requests are always respected.
 - **Power profiles and tokens per watt.** The agent sets a per-GPU power limit. Benchmark each card at a few limits and show tokens per watt. Offer eco, balanced and performance profiles per host, applied with approval, with a measured result and a reset on restart if wanted.
 - **Sleep and wake idle hosts.** Suspend or shut down a host after a configured idle period, excluding pinned models and shared PCs in use. Wake it by Wake-on-LAN or a Proxmox call when a request, a schedule or the warm-loading plan needs it; the gateway's wake-host hold covers the gap. Show expected and actual energy saved from measured GPU power.
+- **Wake-host hold.** If the only eligible host is asleep, the gateway holds the request with a visible "waking host" state and a bounded wait instead of failing ([#166](https://github.com/SplendidChip758/llama-paddock/issues/166)). It builds on sleep and wake, so it ships with them after 1.0.
 - **Ollama updates.** [#74](https://github.com/SplendidChip758/llama-paddock/issues/74): show Ollama versions across the fleet, support pinning, stage updates host by host and offer rollback to the recorded previous version after failed health/GPU checks. State supported install/runtime modes explicitly; Docker and externally managed installs show instructions until a tested update adapter exists.
 - **Fleet state over MQTT.** Optional: publish host, model and availability state so Home Assistant can show the fleet and trigger wake, sleep or shared-PC toggles.
 
