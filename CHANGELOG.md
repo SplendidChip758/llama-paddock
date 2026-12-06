@@ -1,3 +1,123 @@
+## [0.10.0-dev.19](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.18...v0.10.0-dev.19) (2026-11-27)
+
+### Bug Fixes
+
+* **install:** let a dashboard update wait for an automatic one ([#214](https://github.com/SplendidChip758/llama-paddock/issues/214)) ([e0b49ba](https://github.com/SplendidChip758/llama-paddock/commit/e0b49ba3107dcfb99ece187d4bf69cdbb50f6e14))
+
+## [0.10.0-dev.18](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.17...v0.10.0-dev.18) (2026-11-27)
+
+### Bug Fixes
+
+* **install:** stop root backups and rollbacks from following links ([#213](https://github.com/SplendidChip758/llama-paddock/issues/213)) ([d7b8733](https://github.com/SplendidChip758/llama-paddock/commit/d7b873343e01c5524939d4aec7725db263437126))
+
+## [0.10.0-dev.17](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.16...v0.10.0-dev.17) (2026-11-21)
+
+### Bug Fixes
+
+* **dashboard:** say "active" instead of "firing" for alerts ([#212](https://github.com/SplendidChip758/llama-paddock/issues/212)) ([ade1ab6](https://github.com/SplendidChip758/llama-paddock/commit/ade1ab6480fdc2a8211d0d98043b10bd07de67d7))
+
+## [0.10.0-dev.16](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.15...v0.10.0-dev.16) (2026-11-21)
+
+### Features
+
+* **install:** roll back a Linux agent update that doesn't start ([#208](https://github.com/SplendidChip758/llama-paddock/issues/208)) ([3259315](https://github.com/SplendidChip758/llama-paddock/commit/3259315e67d4d6717824067f16bc7207eabf472a)), closes [#34](https://github.com/SplendidChip758/llama-paddock/issues/34) [#34](https://github.com/SplendidChip758/llama-paddock/issues/34)
+
+### Bug Fixes
+
+* **dashboard:** show when the database can't save, instead of only logging it ([#210](https://github.com/SplendidChip758/llama-paddock/issues/210)) ([0e58b2e](https://github.com/SplendidChip758/llama-paddock/commit/0e58b2e99d3ce5fc27290402e93b6e4fe3e2bd0e)), closes [#34](https://github.com/SplendidChip758/llama-paddock/issues/34)
+* **dashboard:** widen the model library drawer ([#211](https://github.com/SplendidChip758/llama-paddock/issues/211)) ([974e2cf](https://github.com/SplendidChip758/llama-paddock/commit/974e2cf84bd0b89603ccdba25e5ad5b47cddab35))
+* **install:** refresh apt's package lists before installing Node.js ([#207](https://github.com/SplendidChip758/llama-paddock/issues/207)) ([061b971](https://github.com/SplendidChip758/llama-paddock/commit/061b971dcbe78751acbc21420ca369be26253258)), closes [#34](https://github.com/SplendidChip758/llama-paddock/issues/34)
+
+## [0.10.0-dev.15](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.14...v0.10.0-dev.15) (2026-11-20)
+
+### Bug Fixes
+
+* **deps:** bump next from 16.4.5 to 16.4.6 in /dashboard in the dashboard-minor-patch group ([#206](https://github.com/SplendidChip758/llama-paddock/issues/206)) ([3e84f05](https://github.com/SplendidChip758/llama-paddock/commit/3e84f0594392b41d490cbfc98a0ca941ac87b68e))
+
+## [0.10.0-dev.14](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.13...v0.10.0-dev.14) (2026-11-16)
+
+### Features
+
+* **dashboard:** update Windows agents from the dashboard ([#203](https://github.com/SplendidChip758/llama-paddock/issues/203)) ([d87019f](https://github.com/SplendidChip758/llama-paddock/commit/d87019fd1af46230c5b6bc941a1d79dbf1dd09a1)), closes [#15](https://github.com/SplendidChip758/llama-paddock/issues/15)
+
+## [0.10.0-dev.13](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.12...v0.10.0-dev.13) (2026-11-15)
+
+### Features
+
+* **dashboard:** sort, collapse and limit the GPU process list ([#202](https://github.com/SplendidChip758/llama-paddock/issues/202)) ([20c96e6](https://github.com/SplendidChip758/llama-paddock/commit/20c96e6c166c4a49d747912e83bde514ccb7066c))
+
+## [0.10.0-dev.12](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.11...v0.10.0-dev.12) (2026-11-15)
+
+### Bug Fixes
+
+* **dashboard:** keep polling when one host's poll fails or hangs ([#201](https://github.com/SplendidChip758/llama-paddock/issues/201)) ([1f4c495](https://github.com/SplendidChip758/llama-paddock/commit/1f4c49599556d500a1ba792142014eb1297b9760))
+
+## [0.10.0-dev.11](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.10...v0.10.0-dev.11) (2026-11-14)
+
+### Features
+
+* **dashboard:** recognize Windows agent releases that ship the setup ([#199](https://github.com/SplendidChip758/llama-paddock/issues/199)) ([08a5a9d](https://github.com/SplendidChip758/llama-paddock/commit/08a5a9d171e99693b43d7b31523b4c127b0544c2)), closes [#18](https://github.com/SplendidChip758/llama-paddock/issues/18)
+
+## [0.10.0-dev.10](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.9...v0.10.0-dev.10) (2026-11-10)
+
+### Bug Fixes
+
+* **deps:** bump next from 16.4.3 to 16.4.5 in /dashboard in the dashboard-minor-patch group ([#196](https://github.com/SplendidChip758/llama-paddock/issues/196)) ([1878a3e](https://github.com/SplendidChip758/llama-paddock/commit/1878a3e4df5c6861d7a431682cfe4df1ed4797f1))
+
+## [0.10.0-dev.9](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.8...v0.10.0-dev.9) (2026-11-10)
+
+### Features
+
+* roll back, switch channel and auto-update from the dashboard ([#195](https://github.com/SplendidChip758/llama-paddock/issues/195)) ([ae880f9](https://github.com/SplendidChip758/llama-paddock/commit/ae880f9eca632c00fa721e1c4d6756a9725b275d)), closes [#15](https://github.com/SplendidChip758/llama-paddock/issues/15) [#48](https://github.com/SplendidChip758/llama-paddock/issues/48) [#193](https://github.com/SplendidChip758/llama-paddock/issues/193) [#48](https://github.com/SplendidChip758/llama-paddock/issues/48)
+
+## [0.10.0-dev.8](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.7...v0.10.0-dev.8) (2026-11-10)
+
+### Features
+
+* update the dashboard from the UI ([#193](https://github.com/SplendidChip758/llama-paddock/issues/193)) ([e4ea339](https://github.com/SplendidChip758/llama-paddock/commit/e4ea339b80e3a2da8dff71a7f3693ab242475605)), closes [#15](https://github.com/SplendidChip758/llama-paddock/issues/15) [#48](https://github.com/SplendidChip758/llama-paddock/issues/48)
+
+## [0.10.0-dev.7](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.6...v0.10.0-dev.7) (2026-11-09)
+
+### Features
+
+* **dashboard:** export and import the configuration ([#194](https://github.com/SplendidChip758/llama-paddock/issues/194)) ([ab22cb0](https://github.com/SplendidChip758/llama-paddock/commit/ab22cb08b770c3d0064c45458f6e5c7e40d99c00)), closes [#87](https://github.com/SplendidChip758/llama-paddock/issues/87) [#87](https://github.com/SplendidChip758/llama-paddock/issues/87)
+
+## [0.10.0-dev.6](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.5...v0.10.0-dev.6) (2026-11-09)
+
+### Features
+
+* add paddock-backup for full backups and restore ([#191](https://github.com/SplendidChip758/llama-paddock/issues/191)) ([a4eb6fc](https://github.com/SplendidChip758/llama-paddock/commit/a4eb6fc7122b88b277e3cd5c08737cbe916f6a91)), closes [#48](https://github.com/SplendidChip758/llama-paddock/issues/48) [#87](https://github.com/SplendidChip758/llama-paddock/issues/87) [#87](https://github.com/SplendidChip758/llama-paddock/issues/87)
+
+## [0.10.0-dev.5](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.4...v0.10.0-dev.5) (2026-11-09)
+
+### Bug Fixes
+
+* **install:** take the agent from the repo at its release tag ([#192](https://github.com/SplendidChip758/llama-paddock/issues/192)) ([cd54748](https://github.com/SplendidChip758/llama-paddock/commit/cd547484df86d58c4fa235b753a7995ab7a3587d))
+
+## [0.10.0-dev.4](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.3...v0.10.0-dev.4) (2026-11-09)
+
+### Features
+
+* **dashboard:** flag outdated agents and update them from the dashboard ([#190](https://github.com/SplendidChip758/llama-paddock/issues/190)) ([de466c3](https://github.com/SplendidChip758/llama-paddock/commit/de466c3efd6fbf446711904bd67fae8e22a7d36a)), closes [#15](https://github.com/SplendidChip758/llama-paddock/issues/15)
+
+## [0.10.0-dev.3](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.2...v0.10.0-dev.3) (2026-11-09)
+
+### Features
+
+* **dashboard:** dismiss a security check without a note ([#189](https://github.com/SplendidChip758/llama-paddock/issues/189)) ([6e01b09](https://github.com/SplendidChip758/llama-paddock/commit/6e01b09e2b89f5871432ac3f297b364b4fe2cc13))
+
+## [0.10.0-dev.2](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0-dev.1...v0.10.0-dev.2) (2026-11-09)
+
+### Features
+
+* **install:** install agents from the llama-paddock-agent releases ([#188](https://github.com/SplendidChip758/llama-paddock/issues/188)) ([a78703e](https://github.com/SplendidChip758/llama-paddock/commit/a78703efcc7689ea8df97f2f66de618edd75ca49)), closes [#59](https://github.com/SplendidChip758/llama-paddock/issues/59) [SplendidChip758/llama-paddock-agent#4](https://github.com/SplendidChip758/llama-paddock-agent/issues/4)
+
+## [0.10.0-dev.1](https://github.com/SplendidChip758/llama-paddock/compare/v0.9.0...v0.10.0-dev.1) (2026-11-09)
+
+### Features
+
+* report and check the agent protocol version ([#187](https://github.com/SplendidChip758/llama-paddock/issues/187)) ([8678206](https://github.com/SplendidChip758/llama-paddock/commit/86782061c1a15b96d5bb59ce62f02e9c007d64dd)), closes [#59](https://github.com/SplendidChip758/llama-paddock/issues/59)
+
 ## [0.9.0](https://github.com/SplendidChip758/llama-paddock/compare/v0.8.0...v0.9.0) (2026-11-08)
 
 ### Features

@@ -1,4 +1,5 @@
 // Shapes shared between the server (route handlers) and the browser.
+import type { AgentIncompatible } from "./protocol";
 
 export interface GpuStats {
   index: number;
@@ -52,13 +53,132 @@ export interface ServiceStatus {
 
 export type Platform = "linux" | "windows";
 
+/** The agent's GET /update: its updater's last run. A successful run leaves nothing behind, so it reads "idle". */
+export interface AgentUpdateStatus {
+  state: "idle" | "running" | "failed";
+  /** systemd's result for a failed run, e.g. "exit-code" */
+  result?: string | null;
+  /** the updater's output, for a failed run */
+  log?: string[];
+}
+
+/** An agent update the dashboard started, until the agent reports the new version or gives up. */
+export interface AgentUpdateRun {
+  state: "running" | "done" | "failed";
+  /** unix seconds */
+  started: number;
+  /** unix seconds, once it settled */
+  ended: number | null;
+  /** the version before the update */
+  from: string | null;
+  /** the version after it, once done */
+  to: string | null;
+  /** why it failed, or that the agent was already up to date */
+  detail: string | null;
+  /** the end of the updater's output when it failed */
+  log: string[];
+}
+
+export interface AgentUpdateInfo {
+  platform: Platform | null;
+  /** the newest agent release for its platform on the channel the dashboard follows; null when unknown */
+  latest: string | null;
+  /** it runs an older version than latest */
+  outdated: boolean;
+  /** the dashboard can update it (POST /api/instances/{id}/agent-update); otherwise it is updated on the host */
+  can_update: boolean;
+  /** why it can't, when it is outdated */
+  manual_reason: string | null;
+  /** the update started from here, if any */
+  run: AgentUpdateRun | null;
+}
+
+/** What the dashboard knows about agent releases (GET /api/agent-releases). */
+export interface AgentReleases {
+  /** "stable" or "dev": the releases the dashboard compares agents with; "off" when it doesn't check */
+  channel: "stable" | "dev" | "off";
+  platforms: Record<Platform, { latest: string | null; checked: number | null; error: string | null; url: string }>;
+}
+
+/** A dashboard release newer than the running one, with its notes (Markdown, as GitHub has them). */
+export interface DashboardRelease {
+  version: string;
+  notes: string;
+  url: string;
+  /** unix seconds */
+  published: number | null;
+}
+
+/** An update of the dashboard itself, as the installer's updater reports it. */
+export interface DashboardUpdateRun {
+  /** requested: waiting for the updater to pick it up; rolled_back: it failed and the previous version is back */
+  state: "requested" | "running" | "done" | "failed" | "rolled_back";
+  /** update, rollback (to an earlier version with its backup), channel (a switch) or automatic (an automatic update) */
+  action: "update" | "rollback" | "channel" | "automatic";
+  /** the version asked for, or installed */
+  version: string | null;
+  /** the version before it */
+  from: string | null;
+  /** unix seconds */
+  started: number | null;
+  finished: number | null;
+  /** what went wrong, or that the updater hasn't picked the request up */
+  message: string | null;
+  /** the pre-update backup, by name (paddock-backup list) */
+  backup: string | null;
+  /** who asked: a username, "automatic" or "terminal" */
+  by: string | null;
+  /** the end of the updater's output */
+  log: string[];
+  /** while running: verify, backup, install or health (checking the new version answers) */
+  phase: "verify" | "backup" | "install" | "health" | null;
+}
+
+/** A finished run in the update history. */
+export interface DashboardUpdateEntry extends Omit<DashboardUpdateRun, "log" | "phase"> {
+  /** its pre-update backup is still kept and it is older than this version: POST {action: "rollback", backup} */
+  can_roll_back: boolean;
+}
+
+/** GET /api/dashboard-update: whether a newer dashboard is out, and how this install updates. */
+export interface DashboardUpdate {
+  current: string;
+  /** the releases this install follows: the installer's channel, else prereleases for a prerelease build */
+  channel: "stable" | "dev";
+  /** false when update_check is off: GitHub isn't asked */
+  check: boolean;
+  latest: string | null;
+  available: boolean;
+  /** releases newer than this one, newest first (at most 10) */
+  releases: DashboardRelease[];
+  /** unix seconds of the last answer from GitHub */
+  checked: number | null;
+  error: string | null;
+  /** the releases page */
+  url: string;
+  /** installer: install/dashboard.sh with its updater; docker: the image; other: anything else */
+  method: "installer" | "docker" | "other";
+  /** an admin can update from the dashboard (POST /api/dashboard-update) */
+  can_update: boolean;
+  /** stable releases install by themselves (installer installs; null elsewhere) */
+  auto_update: boolean | null;
+  /** the last run, if the updater has a record of one */
+  run: DashboardUpdateRun | null;
+  /** finished runs, newest first (at most 50) */
+  history: DashboardUpdateEntry[];
+}
+
 export interface AgentStats {
   ts: number;
   /** missing before 0.6.0; the dashboard then asks /health instead */
   version?: string;
+  /** the agent protocol (lib/protocol.ts); missing before 0.10.0, which means protocol 1 */
+  protocol?: number;
   platform?: Platform;
   /** SHA-256 of the agent's TLS key (agents from 0.7.0 on), missing when it can't serve HTTPS */
   fingerprint?: string | null;
+  /** it can update itself (POST /update): Linux agents from 0.10.0 that the installer set up */
+  self_update?: boolean;
   system: SystemStats;
   nvidia: { available: boolean; error?: string; gpus: GpuStats[]; processes: GpuProcess[] };
   service: ServiceStatus;
@@ -169,6 +289,12 @@ export interface InstanceSnapshot {
   agent_error: string | null;
   version: string | null;
   agent_version: string | null;
+  /** the agent protocol it speaks; null until it answers */
+  agent_protocol: number | null;
+  /** The agent speaks a protocol this dashboard doesn't support, and what to update. Agent calls stop meanwhile. */
+  agent_incompatible: AgentIncompatible | null;
+  /** whether a newer agent release exists, and whether the dashboard can install it; null without an agent */
+  agent_update: AgentUpdateInfo | null;
   ps: LoadedModel[];
   stats: AgentStats | null;
   /** whether Ollama uses the GPU nvidia-smi sees; null without an agent, an NVIDIA GPU or Ollama answering */
@@ -648,6 +774,7 @@ export const AUDIT_ACTIONS = {
   "host.remove": "Removed host",
   "host.agent_https": "Switched agent to HTTPS",
   "host.agent_key": "Accepted agent key",
+  "host.agent_update": "Updated agent",
   "ollama.restart": "Restarted Ollama",
   "ollama.gpu_fix": "Ran a GPU fix",
   "env.change": "Changed environment",
@@ -670,12 +797,19 @@ export const AUDIT_ACTIONS = {
   "security.dismiss": "Dismissed a security check",
   "security.undismiss": "Restored a security check",
   "security.fix": "Fixed data file permissions",
+  "config.export": "Exported the configuration",
+  "config.import": "Imported a configuration",
+  "dashboard.update": "Updated the dashboard",
+  "dashboard.rollback": "Rolled the dashboard back",
+  "dashboard.channel": "Switched release channel",
+  "dashboard.auto_update": "Changed automatic updates",
 } as const;
 export type AuditAction = keyof typeof AUDIT_ACTIONS;
 
 export const AUDIT_GROUPS: Record<string, string> = {
   auth: "Sign-in", user: "Users", token: "API tokens", host: "Hosts", ollama: "Ollama service", env: "Environment",
-  model: "Models", job: "Jobs", alert: "Alerts", benchmark: "Benchmarks", settings: "Settings", security: "Security",
+  model: "Models", job: "Jobs", alert: "Alerts", benchmark: "Benchmarks", settings: "Settings", security: "Security", config: "Configuration",
+  dashboard: "Dashboard",
 };
 
 /**
@@ -815,14 +949,13 @@ export type SecurityCheckId =
   | "ollama_open" | "agent_http" | "agent_token"
   | "default_password" | "dashboard_http" | "data_files" | "api_tokens";
 
-/** pass, fail, or unknown: this poll can't tell (host down, nothing seen yet). dismissed: failing, but someone said it's intended. */
+/** pass, fail, or unknown: this poll can't tell (host down, nothing seen yet). dismissed: failing, but someone marked it intended. */
 export type SecurityState = "pass" | "fail" | "unknown" | "dismissed";
 
 export interface SecurityDismissal {
   /** a host id, or DASHBOARD_TARGET */
   instance: string;
   check: SecurityCheckId;
-  note: string;
   user: string | null;
   /** unix seconds */
   t: number;

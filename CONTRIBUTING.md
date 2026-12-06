@@ -19,12 +19,10 @@ Before pushing, run the same checks as CI from the repository root:
 ```bash
 (cd dashboard && npm ci && npm run typecheck && npm run build && npm run test:scenarios)
 (cd test/e2e && npm ci && npx playwright install chromium && npm test)
-node --check agent/linux/paddock-agent.mjs
-node --check agent/windows/paddock-agent.mjs
 for f in install/*.sh .github/scripts/*.sh; do bash -n "$f"; done
 ```
 
-For behavior changes, also exercise the built dashboard against a real or simulated Ollama/agent, add a [scenario test](#scenario-tests) when the simulator can show the behavior (or a [browser test](#browser-tests) when only the UI does), and describe what you ran in the PR. Keep the Linux and Windows agent APIs aligned. Update the relevant documentation and README entry points when adding settings, endpoints or behavior.
+For behavior changes, also exercise the built dashboard against a real or simulated Ollama/agent, add a [scenario test](#scenario-tests) when the simulator can show the behavior (or a [browser test](#browser-tests) when only the UI does), and describe what you ran in the PR. Update the relevant documentation and README entry points when adding settings, endpoints or behavior.
 
 Read [AGENTS.md](AGENTS.md) and the area-specific rules it links before changing code. Never commit runtime data, tokens, passwords or private host details.
 
@@ -58,7 +56,7 @@ The control API changes a host's behavior while everything runs:
 | `pull` | `normal`, `stall` (stops making progress), `fail` (error line mid-stream), `drop` (connection cut mid-stream) |
 | `create` | `normal`, `stall`, `fail` |
 | `ollama_key`, `agent_token` | require a different key (or `null` for none) or token, like a rotated credential |
-| `pull_seconds`, `ollama_version`, `agent_version` | download speed; versions to report (`agent_version: null` leaves it out of `/stats`, like agents before 0.6.0) |
+| `pull_seconds`, `ollama_version`, `agent_version`, `agent_protocol` | download speed; versions to report (`agent_version: null` leaves it out of `/stats`, like agents before 0.6.0; `agent_protocol: null` leaves the protocol out, like agents before 0.10.0) |
 | `ps_size_vram` | `false` leaves `size_vram` out of `/api/ps`, so the GPU/CPU split is unknown |
 | `gpu_temp`, `vram_pct`, `disk_pct`, `models_disk_pct` | readings for the alert rules: every GPU's °C, each GPU's memory in use (%), the root filesystem (%), and a separate filesystem for `OLLAMA_MODELS` (%). `null` goes back to the simulated values |
 | `crash` | `ollama`: the Ollama process dies and a new one starts (new pid, models unloaded); `runner`: the first loaded model's runner exits while `/api/ps` still lists the model |
@@ -101,6 +99,8 @@ They use `node:test` and need no dependencies. Ports come from 18100–18119 (da
 
 When you change how the dashboard reacts to a host, add or extend a scenario. If the agent API changes, update the simulator with it: the `real-agent` test compares their shapes.
 
+The `real-agent` test runs the agent release named in `test/agent-release`. `npm run test:scenarios` downloads it into `test/.agent/` first (`node test/agent.mjs`) and checks it against the release's `SHA256SUMS`. To test an agent change from a clone of [llama-paddock-agent](https://github.com/SplendidChip758/llama-paddock-agent), point `PADDOCK_AGENT_SRC` at it: `PADDOCK_AGENT_SRC=../../llama-paddock-agent npm run test:scenarios`. Bump `test/agent-release` when the dashboard needs a newer agent.
+
 ### Browser tests
 
 `test/e2e/` drives the same stack in Chromium with [Playwright](https://playwright.dev): the first sign-in and forced password change, signed-out deep links, the fleet overview (hosts, GPUs, loaded models, a host going down and coming back), every host tab, and pulling a model. `global-setup.mjs` starts the simulator and the built dashboard with the scenario harness. The `setup` project signs in through the UI and saves the session for the other tests. Playwright is a dev dependency of `test/e2e/` only; the dashboard doesn't depend on it.
@@ -115,6 +115,28 @@ npx playwright show-report        # traces, screenshots and videos of failures
 ```
 
 CI runs them in the `e2e` job and uploads the report when a test fails. Find elements by role, label or visible text (`getByRole`, `getByLabel`), not by CSS where you can avoid it, and wait with `expect(...)` instead of fixed sleeps. Tests share one dashboard and simulator and run one at a time, so a test that changes a host's scenario puts it back in a `finally`.
+
+### Installer update tests
+
+CI's `installer-update` job runs `install/dashboard.sh` for real (`.github/scripts/installer-update-test.sh`), in an Ubuntu container with systemd, against a fake GitHub (`.github/scripts/fake-github.mjs`, set with `PADDOCK_GITHUB_API` and `PADDOCK_SELF_URL`). It installs the latest stable release and updates it to the PR's build, and checks that every `GET` endpoint in `docs/api.md` still answers with the fields the stable release had (`.github/scripts/api-shapes.mjs`: a field that's gone or changed type fails the job, so document an intended change and say so in the PR). Then it checks a download that doesn't match `SHA256SUMS`, a release that doesn't start, an update asked for from the dashboard, an update killed half way and a rollback from the dashboard. It needs Docker and about 10 minutes. To run it yourself:
+
+```bash
+bash .github/scripts/prepare-release.sh 64.0.0 && git checkout dashboard/package.json dashboard/package-lock.json
+tag=$(gh release list --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
+gh release download "$tag" -D "/tmp/stable/$tag" -p 'llama-paddock-dashboard-*.tar.gz' -p SHA256SUMS
+bash .github/scripts/installer-update-test.sh "/tmp/stable/$tag" dist/llama-paddock-dashboard-v64.0.0.tar.gz
+```
+
+The container runs privileged, for systemd. It has its own network: the fake GitHub listens on Docker's bridge address and the dashboard on `127.0.0.1:18081`.
+
+The `agent-update` job does the same for `install/agent.sh` (`.github/scripts/agent-update-test.sh`): it installs the latest stable agent and updates it to the agent in `test/agent-release`, published under new versions, then checks a damaged download, an agent that doesn't start, the agent's `POST /update` (what the dashboard uses), an update killed half way and uninstalling. About 3 minutes:
+
+```bash
+tag=$(gh release list -R SplendidChip758/llama-paddock-agent --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
+gh release download -R SplendidChip758/llama-paddock-agent "$tag" -D "/tmp/agent-stable/$tag"
+gh release download -R SplendidChip758/llama-paddock-agent "$(cat test/agent-release)" -D /tmp/agent-new -p paddock-agent-linux.mjs
+bash .github/scripts/agent-update-test.sh "/tmp/agent-stable/$tag" /tmp/agent-new/paddock-agent-linux.mjs
+```
 
 ### Browser automation for AI agents
 
@@ -264,11 +286,11 @@ Dependabot opens its PRs against `dev`, like everyone else.
 
 ## How a release happens
 
-Pushes to `main` or `dev` that change dashboard/agent code or release configuration run `.github/workflows/release.yml`; it can also be started manually. Docs-only changes do not trigger it. Installer scripts are served directly from their branch, so merging an installer change makes it live immediately without a release. If any commit since the last tag is a `feat`, `fix`, `perf`, `revert` or breaking change, semantic-release:
+Pushes to `main` or `dev` that change dashboard code or release configuration run `.github/workflows/release.yml`; it can also be started manually. Docs-only changes do not trigger it. Installer scripts are served directly from their branch, so merging an installer change makes it live immediately without a release. If any commit since the last tag is a `feat`, `fix`, `perf`, `revert` or breaking change, semantic-release:
 
 1. works out the next version from those commits,
-2. stamps it into `dashboard/package.json`, `dashboard/package-lock.json` and both agents, and updates `CHANGELOG.md`,
-3. builds the dashboard tarball and agents into `dist/`,
+2. stamps it into `dashboard/package.json` and `dashboard/package-lock.json`, and updates `CHANGELOG.md`,
+3. builds the dashboard tarball into `dist/`,
 4. commits the bumped files as `chore(release): x.y.z [skip ci]` and tags `vX.Y.Z`,
 5. creates the GitHub release with the generated notes and the `dist/` assets.
 
@@ -278,4 +300,4 @@ On `dev` the same steps produce a prerelease instead: version `X.Y.Z-dev.N`, a G
 
 If nothing releasable landed (only `docs`, `chore`, `ci` and so on), the workflow exits without releasing.
 
-Release assets include `llama-paddock-dashboard-vX.Y.Z.tar.gz`, both agent scripts, `llama-paddock-agent-windows.zip` (the Windows agent with its installer) and `SHA256SUMS`. Runtime dependency and base-image updates from Dependabot use `fix(deps): …` so they ship in patch releases.
+Release assets are `llama-paddock-dashboard-vX.Y.Z.tar.gz` and `SHA256SUMS`. The agents are released the same way from their own repositories, [llama-paddock-agent](https://github.com/SplendidChip758/llama-paddock-agent) (Linux) and [llama-paddock-win-agent](https://github.com/SplendidChip758/llama-paddock-win-agent) (Windows), each with its own versions. Runtime dependency and base-image updates from Dependabot use `fix(deps): …` so they ship in patch releases.

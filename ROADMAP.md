@@ -11,7 +11,7 @@ llama-paddock is the control plane for inference hardware you own. Gateways rout
 | M1 | [Foundations](#m1-foundations) | Reliable history, secure connections, automated checks, Grafana | 0.x |
 | M2 | [Model workbench](#m2-model-workbench) | Find, size, create and benchmark models | 0.x |
 | M3 | [Alerts & diagnostics](#m3-alerts--diagnostics) | Find out when something breaks, and why | 0.x |
-| M4 | [Access & displays](#m4-access--displays) | Users, scoped tokens, audit log, accessibility and themes | 0.x |
+| M4 | [Access & displays](#m4-access--displays) | Users, scoped tokens, audit log and themes | 0.x |
 | M5 | [Updates](#m5-updates--10) | Tested upgrades, backup and recovery | ends with **1.0** |
 | M6 | [Platforms](#m6-platforms) | Agent platforms, local inference backends, GPU topology, shared PCs | 1.x |
 | M7 | [Routing gateway](#m7-routing-gateway) | Transparent fleet gateway, providers and optimization | core 1.x; see Versioning |
@@ -52,18 +52,17 @@ Versions are cut by semantic-release from commit messages, so a milestone usuall
 |---|---|---|
 | [#82](https://github.com/SplendidChip758/llama-paddock/issues/82) | Simulated host and agent in CI | Every later gate check runs on it |
 | [#59](https://github.com/SplendidChip758/llama-paddock/issues/59) | Agents in their own repository with a protocol version and independent releases | Agent updates pull from its releases |
-| [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) | Windows agent as a real Windows service (base), replacing the scheduled task | A supported Windows install the upgrade promise can cover |
-| [#86](https://github.com/SplendidChip758/llama-paddock/issues/86) | Accessibility: keyboard, screen readers, contrast | Named in the checklist |
+| [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) | Windows agent as a Windows service in C#, alongside the Ollama tray app, with its tray app as the session helper | A supported Windows install the upgrade promise can cover |
 | [#15](https://github.com/SplendidChip758/llama-paddock/issues/15) | Agent versions and agent updates from the dashboard, with verified assets and recovery | Upgrade promise |
 | [#87](https://github.com/SplendidChip758/llama-paddock/issues/87) | Backup and restore: config export, full pre-update backup, CLI restore | Recovery promise |
 | [#48](https://github.com/SplendidChip758/llama-paddock/issues/48) | Dashboard update from the UI and the documented Docker path | Upgrade promise |
 | [#34](https://github.com/SplendidChip758/llama-paddock/issues/34) | Run the checklist, record the evidence, make the deliberate semantic-release change | The gate itself |
 
-**Explicitly not in 1.0.0:** anything in M6 to M13, including the Ollama updater (#74, now M8), the wall display and PWA (#11 and #12, now M13), the Windows service's full feature set (#148) and the quality lab (M11).
+**Explicitly not in 1.0.0:** anything in M6 to M13, including the Ollama updater (#74, now M8), accessibility (#86, now Later), the wall display and PWA (#11 and #12, now M13), the Windows headless mode (#148) and the rest of the tray app (#35) and the quality lab (M11).
 
 ### Delivery order
 
-Through 1.0.0: #82, then #59 and #18 together, then #86, then #15 and #87 together, then #48, then #34. Nothing else merges ahead of these unless it is a fix.
+Through 1.0.0: #82, then #59 and #18 together, then #15 and #87 together, then #48, then #34. #18 runs behind the others: its C# rewrite and Windows agent updates (#15's Windows half) are the last items before #34. Nothing else merges ahead of these unless it is a fix.
 
 After 1.0.0, in slices, each gated by evidence before the next widens scope:
 
@@ -80,8 +79,8 @@ This is the release gate; [#34](https://github.com/SplendidChip758/llama-paddock
 
 - M1's done-when checks pass, including verified connections and simulator regression checks. History and observed availability/model events survive restarts; missing observations remain unknown, and persistence failures are visible.
 - M2's done-when checks pass: a model can be found in the library and created, a reproducible benchmark compares two hosts, and fit estimates state their assumptions and confidence. Unknown estimates and remote cloud models are clearly identified.
-- Core M3 alerts and GPU/context diagnostics have reproducible simulator checks, including firing, resolution, flapping and observation gaps.
-- M4 users, scoped API tokens and audit records work; permissions are enforced on the server, viewer/display credentials cannot mutate state, and existing login data migrates. Core controls work with a keyboard and expose accessible names.
+- Core M3 alerts and GPU/context diagnostics have reproducible simulator checks, including alerting, resolution, flapping and observation gaps.
+- M4 users, scoped API tokens and audit records work; permissions are enforced on the server, viewer/display credentials cannot mutate state, and existing login data migrates.
 - The agent protocol has a documented compatibility range independent of dashboard/agent release numbers. CI covers supported older agents, incompatible agents, and upgrade order.
 - The Windows agent runs as a service and migrates from the scheduled task without losing its token.
 - Supported stable upgrade paths and platform exceptions are documented. Automatic migrations, config/env compatibility and a documented stable `/api` are verified by CI starting from the latest stable 0.x release before 1.0. Subsequent 1.x releases test their supported stable predecessors.
@@ -124,33 +123,32 @@ Know when something breaks and why, with evidence. Hardware health, request expl
 
 - **Alert rules.** GPU temperature, VRAM usage, host/agent offline, Ollama crashed or restarting, disk nearly full, model partly on CPU. Rules have thresholds, a duration ("for 2 minutes"), and apply to the whole fleet or to single hosts.
 - **Notification channels.** Generic webhook, Discord, Slack and email (SMTP). Each rule can go to one or more channels, and each channel has a test button.
-- **Alert history and uptime.** Persist firing/resolved transitions, affected-host badges and silences. Suppress repeats and flapping. Show Ollama and agent availability separately, using M1 observations; report observation coverage and unknown intervals rather than treating dashboard downtime as host uptime or failure.
+- **Alert history and uptime.** Persist alert/resolved transitions, affected-host badges and silences. Suppress repeats and flapping. Show Ollama and agent availability separately, using M1 observations; report observation coverage and unknown intervals rather than treating dashboard downtime as host uptime or failure.
 - **GPU check.** Compare detected hardware with Ollama's observed placement and relevant discovery/error logs. Flag unexpected CPU fallback with evidence and a likely fix, while allowing intentional CPU-only/offload configurations. Missing telemetry alone must not be diagnosed as GPU loss.
 - **Context and reload warnings.** Compare observed context with configured intent and flag possible overrides or truncation risk. A smaller context alone does not prove a client overrode it or that a prompt was truncated. Use M1 observed model events and available log evidence to identify reload churn, label incomplete evidence, and suggest likely causes.
 - **Request log.** Requests per host from Ollama's own log: which clients call it, which endpoints, error rates and slow requests. No gateway needed. Prompts aren't recorded.
 - **Security checks.** A page that checks each host and the dashboard itself: Ollama reachable without its key, an agent still on plain HTTP, the default password unchanged, data files readable by others. Each failing check links to the fix, and can send an alert.
-- **Simulator coverage.** Extend M1's simulator for overheating, GPU loss, reload churn, disk pressure and notification delivery failures. Reuse it to verify alert durations, firing/resolution, repeat suppression, restarts and missing observations.
+- **Simulator coverage.** Extend M1's simulator for overheating, GPU loss, reload churn, disk pressure and notification delivery failures. Reuse it to verify alert durations, alerting/resolution, repeat suppression, restarts and missing observations.
 
-**Done when:** offline and overheating scenarios each deliver firing and resolved notifications through configured channels without flapping spam; unexpected GPU fallback and context/reload risks show supporting evidence; and uptime includes observation coverage. The full milestone also delivers request logs and security checks. Core alert/diagnostic behavior is reproducible with the M1 simulator.
+**Done when:** offline and overheating scenarios each deliver alert and resolved notifications through configured channels without flapping spam; unexpected GPU fallback and context/reload risks show supporting evidence; and uptime includes observation coverage. The full milestone also delivers request logs and security checks. Core alert/diagnostic behavior is reproducible with the M1 simulator.
 
 ## M4: Access & displays
 
-Users, scoped tokens, audit records, accessibility and themes, all before 1.0. The wall display and the PWA build on the same credentials in M13; keep the credential design ready for display and gateway scopes.
+Users, scoped tokens, audit records and themes, all before 1.0. The wall display and the PWA build on the same credentials in M13; keep the credential design ready for display and gateway scopes.
 
 - **Users and roles.** Several users, each with an **admin** role (full control) or a **viewer** role (read-only). Admins manage users in the UI. The current single login becomes the first admin.
 - **API tokens.** Tokens for scripts, Home Assistant and cron jobs, stored hashed and shown once. Enforce explicit scopes and user permissions on every request, with expiry/revocation and no privilege increase after a role change. Display links and gateway keys (M7) build on the same credential mechanism but have distinct scopes; a display token must not grant general API or gateway access.
 - **Audit log.** Who restarted, changed or deleted what, and when. Admins can filter it by user, host and action. No prompts, passwords or env values are recorded.
 - **Themes.** A light / dark / system switch, built-in presets (including high contrast), and a custom theme editor for the accent, background, text and status colors, with a contrast check. Themes are saved per user and can be imported and exported as JSON. Charts and the wall display follow the theme.
-- **Accessibility.** Keyboard navigation, screen reader labels, status never shown by colour alone, and reduced motion, checked in CI so it doesn't regress.
 
-**Done when:** a viewer account can't change anything, a script can read the fleet with a viewer token, the dashboard works with a keyboard alone and with a screen reader, and each user can pick or build their own color theme.
+**Done when:** a viewer account can't change anything, a script can read the fleet with a viewer token, and each user can pick or build their own color theme.
 
 ## M5: Updates → 1.0
 
 Safe upgrades and recovery on supported installations. The 1.0 checklist above is the release gate. Updating Ollama itself is fleet work and lives in M8.
 
 - **Agent repository.** Move agents to their own repo with independent releases. Report a protocol version and capabilities so compatibility does not rely on comparing agent and dashboard version numbers. Document the supported range and test mixed-version fleets and upgrade order. Required before agent updates, so part of 1.0.
-- **Windows service (base).** The Windows agent runs as a real Windows service with no logged-in user: service install and uninstall from the installer, start, stop and restart, logs in a known place, token and TLS identity preserved across updates, and a tested migration from the scheduled-task setup. The service starts and manages `ollama serve` itself in this version; the session helper for tray-app installs and the rest of the feature set follow in M6. Tracked as [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) and part of 1.0.
+- **Windows service (base).** The Windows agent is rewritten in C# (.NET Worker Service) and runs as a Windows service from boot, with no Node.js to install. It runs alongside the Ollama tray app, as the Linux agent runs alongside `ollama.service`: Ollama is left as it is and updates itself. The agent's own tray app starts at sign-in and is the session helper that restarts Ollama and applies its user environment variables. A setup program installs, upgrades and uninstalls it; logs are in a known place; the token and TLS identity survive updates, and the move from the scheduled task is tested. Windows agents update from the dashboard like Linux ones. Tracked as [#18](https://github.com/SplendidChip758/llama-paddock/issues/18) and part of 1.0.
 - **Agent updates.** Offer compatible releases on the selected stable/prerelease channel. Verify release assets against `SHA256SUMS`, preserve tokens and TLS identity, replace atomically, check health and provide a tested recovery path. Show per-host outcomes, allow staged rollouts and stop a bulk rollout when its health checks fail.
 - **Dashboard updates.** Check for a compatible newer release on the install's channel and show release notes. Installer installs use an admin-only, narrowly scoped privileged updater, a consistent full backup and post-update health checks. Docker installs show the image-update command; test that path and document its backup/restore steps. Do not promise one-click updates for unsupported installation methods.
 - **Backup and restore.** Provide an encrypted configuration export for moving hosts, credentials, settings and users to a new install. Separately take a consistent full pre-update backup, including the database/history and required config/auth files, with schema/application versions. A config-only export is not an update rollback. Test restoration with the matching application version and provide a CLI recovery path when the UI is unavailable.
@@ -162,8 +160,8 @@ Safe upgrades and recovery on supported installations. The 1.0 checklist above i
 
 The Windows service base ships before 1.0 as part of M5; everything here is 1.x. For inference backends: one adapter contract, then one additional backend end to end, then others by demand. Read-only support is a valid first tier.
 
-- **Windows service, full features.** Service mode with the user-session helper so a tray-app Ollama and its user environment variables work; both modes supported and tested; the installer chooses the mode and the scheduled task stays as a fallback; environment editing in both modes. The tray icon acts as the session helper. Shared-PC mode builds on this.
-- **Windows tray icon.** Agent and Ollama status at a glance. A menu to open the dashboard, restart Ollama, open logs or copy the token. It also serves as the user-session helper for service mode.
+- **Windows headless mode.** For PCs nobody signs into, an opt-in mode in which the service runs `ollama serve` itself instead of the tray app: Ollama updates without clashing, access to the models folder, cloud model sign-in, and environment editing in both modes. Tracked as [#148](https://github.com/SplendidChip758/llama-paddock/issues/148).
+- **Windows tray app, full menu.** Its base (status and session helper) ships in M5. Here: a menu to open the dashboard, restart Ollama, open logs or copy the token, and notifications when Ollama crashes or the agent updates.
 - **Shared-PC mode.** Use a gaming or work PC as a node without giving it up. The tray menu gets Available / Not available / Automatic. In Automatic, the agent detects the user: input idle time, a fullscreen or foreground game, other processes using the GPU. While the user is active the host reports "shared, in use": the dashboard shows it, scheduling excludes it and the gateway drains in-flight requests. When the user returns to a host with a model loaded, the tray says which model and how much VRAM, with unload now or keep for a while, and unloads after a grace period unless kept. Idle thresholds and quiet hours are per host. Windows first via the tray; Linux desktops via the same agent state later. The host's availability windows are recorded so warm loading and routing can learn them.
 - **WSL installer.** Install the agent inside WSL2 (systemd or not), including the Windows-side port forwarding/firewall needed for the dashboard to reach it.
 - **Ollama in Docker.** The agent detects Ollama running in a container and restarts it, reads its logs and checks its version through the Docker API. Its environment is shown read-only, since compose owns it.
@@ -283,6 +281,7 @@ Builds on M4's credentials after 1.0: more screens for the same fleet.
 
 New ideas can be proposed through feature requests and assigned a milestone once their scope is clear. Detailed designs for the items below live in the [planning repository](https://github.com/SplendidChip758/llama-paddock-docs).
 
+- **Accessibility.** Keyboard navigation, screen reader labels, status never shown by colour alone, and reduced motion, checked in CI so it doesn't regress ([#86](https://github.com/SplendidChip758/llama-paddock/issues/86)). Not a 1.0 gate.
 - **Cross-node model sharding.** Splitting one model across GPUs on different hosts. llama.cpp's RPC backend is documented by its maintainers as experimental and insecure, and vLLM multi-node needs modern GPUs and a trusted network. A lab spike on isolated hardware may inform it; unscheduled until a supported runtime path exists.
 - **GPU capacity provisioner.** Quoting, renting, bootstrapping and terminating cloud GPUs from the dashboard with separate authorization and spend caps. M8's rented-host enrollment covers the manual path; evaluate existing provisioners before writing provider code.
 - **Infrastructure simulator.** What-if comparisons (a new GPU, a bigger model, rented capacity versus API tokens) built from measured profiles with explicit uncertainty. Needs M2 extensions, M9 profiles and M6 topology first; the advisor cards shipped earlier in M3.

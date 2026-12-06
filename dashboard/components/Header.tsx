@@ -10,9 +10,9 @@ import { Logo } from "./Logo";
 import { api } from "@/lib/format";
 import { MODES, PALETTES, applyTheme, currentTheme, type Mode, type Palette } from "@/lib/theme";
 import { loudAlerts } from "./AlertBits";
+import { VersionLink } from "./DashboardUpdate";
 
 export function Header({ version }: { version: string }) {
-  const pre = version.includes("-");
   const { instances, jobs, setJobsOpen, me, alerts, readOnly, security } = usePaddock();
   const path = usePathname();
   const m = path.match(/^\/i\/([^/]+)(?:\/([^/]+))?/);
@@ -20,7 +20,7 @@ export function Header({ version }: { version: string }) {
   const tab = m?.[2] ?? "monitor";
   const running = jobs.filter((j) => j.state === "running").length;
   // silenced and acknowledged alerts still show on the Alerts page, but don't call for attention
-  const firing = loudAlerts(alerts).length;
+  const active = loudAlerts(alerts).length;
 
   return (
     <>
@@ -28,7 +28,7 @@ export function Header({ version }: { version: string }) {
         <Link className="brand" href="/" aria-label="llama-paddock home">
           <Logo />
         </Link>
-        <span className={`ver ${pre ? "pre" : ""}`} title={`llama-paddock dashboard ${version}${pre ? " (prerelease)" : ""}`}>v{version}</span>
+        <VersionLink version={version} />
         <nav className="instnav">
           <Link href="/" className={path === "/" ? "active" : ""}>Overview</Link>
           {instances.map((st) => {
@@ -44,9 +44,9 @@ export function Header({ version }: { version: string }) {
         <Link href="/benchmarks" className={`jobsbtn ${path === "/benchmarks" ? "active" : ""}`} title="Run and compare benchmarks">Benchmarks</Link>
         {!readOnly && <Link href="/prompt" className={`jobsbtn ${path === "/prompt" ? "active" : ""}`} title="Chat with a model and time the answer">Prompt</Link>}
         <Link href="/alerts" className={`jobsbtn ${path === "/alerts" ? "active" : ""}`}
-          title={firing ? `${firing} alert${firing === 1 ? "" : "s"} firing` : "Alert rules"}>
+          title={active ? `${active} active alert${active === 1 ? "" : "s"}` : "Alert rules"}>
           <span>Alerts</span>
-          {firing > 0 && <span className="pill alert">{firing}</span>}
+          {active > 0 && <span className="pill alert">{active}</span>}
         </Link>
         <Link href="/security" className={`jobsbtn ${path === "/security" ? "active" : ""}`}
           title={security?.failing ? `${security.failing} security check${security.failing === 1 ? "" : "s"} failing` : "Security checks"}>
@@ -119,6 +119,7 @@ function UserMenu({ username, role }: { username: string; role?: string | null }
         <div className="menu" onClick={(e) => (e.target as HTMLElement).closest("a") && close()}>
           {role === "admin" && <Link href="/users">Users</Link>}
           {role === "admin" && <Link href="/audit">Audit log</Link>}
+          {role === "admin" && <Link href="/backup">Backup</Link>}
           <Link href="/tokens">API tokens</Link>
           <Link href="/change-password">Change password</Link>
           <button onClick={signOut}>Sign out</button>

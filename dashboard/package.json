@@ -1,6 +1,6 @@
 {
   "name": "llama-paddock",
-  "version": "0.9.0",
+  "version": "0.10.0-dev.19",
   "private": true,
   "engines": {
     "node": ">=22.13"
@@ -11,10 +11,10 @@
     "build": "next build",
     "start": "next start -p 8080",
     "typecheck": "next typegen && tsc --noEmit",
-    "test:scenarios": "node --test --test-concurrency=1 --test-timeout=180000 \"../test/scenarios/*.test.mjs\""
+    "test:scenarios": "node ../test/agent.mjs && node --test --test-concurrency=1 --test-timeout=180000 \"../test/scenarios/*.test.mjs\""
   },
   "dependencies": {
-    "next": "16.4.5",
+    "next": "16.4.6",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "server-only": "^0.0.1",

@@ -13,18 +13,22 @@ import {
 import { evaluateAlerts, forgetAlerts, type PolledHost } from "./alerts";
 import { diagnoseGpu, isGpuLogLine, modelKey, ollamaRun, onCpu, readLog, type GpuEvidence } from "./gpucheck";
 import { HttpError } from "./http-error";
+import { agentProtocol, incompatibleText, protocolCompat, type AgentIncompatible } from "./protocol";
+import { agentChannel, compareVersions, latestAgent } from "./agentReleases";
 import {
   RELOAD_WINDOW_S, contextCheck, loadStats, reloadChurn, unseenLoads, type LoadStats, type ModelInfo,
 } from "./modelcheck";
 import { fitEnv, settingsKey } from "./fit";
 import { nativeContext, parseParameters } from "./params";
 import { startNotifications } from "./notify";
+import { writeLock } from "./store";
 import { dashboardChecks, forgetDismissals, hostChecks, probeOllama, summarize, type OllamaProbe } from "./security";
 import { forgetRequests, syncRequests } from "./requests";
+import { saved, saveFailed } from "./storage";
 import { isCloudModel, withSplit } from "./split";
 import {
   DASHBOARD_TARGET,
-  type AgentGpuCheck, type AgentStats, type EnvState, type FitHost, type FitMeasurement, type GpuCheck, type GpuFixAction, type HistoryPoint, type HostEvent,
+  type AgentGpuCheck, type AgentStats, type AgentUpdateInfo, type AgentUpdateRun, type AgentUpdateStatus, type Platform, type EnvState, type FitHost, type FitMeasurement, type GpuCheck, type GpuFixAction, type HistoryPoint, type HostEvent,
   type InstanceSnapshot, type JobInfo, type LoadedModel, type PsModel, type ReloadChurn, type SecurityCheck, type SecurityTarget,
 } from "./types";
 
@@ -67,6 +71,15 @@ class InstanceState {
   version: string | null = null;
   agent_version: string | null = null;
   agent_version_checked = 0;
+  /** the agent protocol it speaks; null until it answers */
+  agent_protocol: number | null = null;
+  /** set while it speaks a protocol this dashboard doesn't support: the only call made to it is the poll */
+  agent_incompatible: AgentIncompatible | null = null;
+  agent_platform: Platform | null = null;
+  /** it reports that it can update itself (POST /update) */
+  agent_self_update = false;
+  /** the agent update started from the dashboard; see followAgentUpdate() */
+  agent_update_run: AgentUpdateRun | null = null;
   /** the key the agent presented instead of the pinned one; agent calls stop until it is accepted */
   agent_key_changed: string | null = null;
   /** the key an http:// agent reports having, i.e. it can serve HTTPS */
@@ -74,6 +87,10 @@ class InstanceState {
   ps: PsModel[] = [];
   stats: AgentStats | null = null;
   updated: number | null = null;
+  /** a poll of this host is still running: the next round skips it rather than start another */
+  polling = false;
+  /** the last error that stopped a poll of this host, so it is logged once and not every round */
+  poll_error: string | null = null;
   /** what has been recorded in the events table for this host; see observe() */
   observed: Observation | null = null;
   /** Ollama restarts started from the dashboard that are still running, and when the last one's effects should be over (ms) */
@@ -138,6 +155,28 @@ class InstanceState {
     return reloadChurn(this.loadStats(), this.unseenLoads(), this.env());
   }
 
+  /** Whether a newer agent is out, and whether the dashboard can install it or the host has to. */
+  agentUpdate(): AgentUpdateInfo | null {
+    if (!this.inst.agent_url) return null;
+    const platform = this.agent_platform;
+    const latest = platform ? latestAgent(platform, paddock().settings) : null;
+    const outdated = !!latest && (compareVersions(this.agent_version, latest) ?? 0) < 0;
+    let manual: string | null = null;
+    if (this.agent_key_changed) manual = "the agent presented a different key: accept it first";
+    else if (!platform || !this.agent_version) manual = "the agent hasn't reported its version yet";
+    else if (this.agent_incompatible === "update-dashboard") manual = "the agent is newer than this dashboard supports";
+    else if (!this.agent_ok && !this.agent_incompatible) manual = "the agent isn't answering";
+    else if (!this.agent_self_update) {
+      // Windows agents update themselves from 0.10.0 (the C# service); the ones before it are run by a scheduled task
+      manual = platform === "windows" ? "this agent is too old to update itself: run the newest setup on the PC once"
+        : "this agent is too old to update itself: run update-llama-paddock-agent on the host once";
+    }
+    let run = this.agent_update_run;
+    // a finished update stays on screen for a while; a failed one until the next attempt
+    if (run?.state === "done" && run.ended && Date.now() / 1000 - run.ended > AGENT_UPDATE_SHOWN_S) run = null;
+    return { platform, latest, outdated, can_update: manual === null, manual_reason: manual, run };
+  }
+
   snapshot(): InstanceSnapshot {
     const i = this.inst;
     return {
@@ -146,7 +185,8 @@ class InstanceState {
       agent_key_changed: this.agent_key_changed, agent_https_fingerprint: this.agent_https_fingerprint,
       has_ollama_proxy_key: !!i.ollama_proxy_key, source: i.source,
       ollama_ok: this.ollama_ok, ollama_error: this.ollama_error, agent_ok: this.agent_ok,
-      agent_error: this.agent_error, version: this.version, agent_version: this.agent_version, ps: this.loadedModels(), stats: this.stats, gpu_check: this.gpuCheck(),
+      agent_error: this.agent_error, version: this.version, agent_version: this.agent_version,
+      agent_protocol: this.agent_protocol, agent_incompatible: this.agent_incompatible, agent_update: this.agentUpdate(), ps: this.loadedModels(), stats: this.stats, gpu_check: this.gpuCheck(),
       reload_churn: this.reloadChurn(), updated: this.updated,
     };
   }
@@ -182,6 +222,7 @@ const g = globalThis as unknown as { __paddock?: Paddock };
 export function paddock(): Paddock {
   if (!g.__paddock) {
     const settings = loadSettings();
+    writeLock();
     g.__paddock = {
       settings,
       instances: new Map(settings.instances.map((i) => [i.id, new InstanceState(i)])),
@@ -282,8 +323,15 @@ export function addInstance(body: InstanceInput): Instance {
 export function updateInstance(id: string, body: InstanceInput): Instance {
   const p = paddock();
   const st = editable(id);
+  const inst: Instance = { ...st.inst, ...hostFields(body, st.inst) };
+  replaceInstance(p, st, inst);
+  persistHosts(p);
+  return inst;
+}
+
+function replaceInstance(p: Paddock, st: InstanceState, inst: Instance) {
+  const { id } = inst;
   const prev = st.inst;
-  const inst: Instance = { ...prev, ...hostFields(body, prev) };
   // New endpoints mean the old status and history no longer apply. A new Ollama key, the switch to
   // https:// or a new pin don't: it's the same server, so only the status is reset (the next poll fills it in again).
   const moved = inst.ollama_url !== prev.ollama_url || !sameEndpoint(inst.agent_url, prev.agent_url) || inst.agent_token !== prev.agent_token;
@@ -302,8 +350,26 @@ export function updateInstance(id: string, body: InstanceInput): Instance {
     next.restart_settled = st.restart_settled;
     p.instances.set(id, next);
   } else st.inst = inst;
-  persistHosts(p);
-  return inst;
+}
+
+/**
+ * Take in hosts.json and the learned pins after a configuration import wrote them. An import only
+ * adds and replaces, so no host goes; config.yaml's own hosts are left as they were loaded.
+ */
+export function reloadHosts() {
+  const p = paddock();
+  for (const inst of loadSettings().instances) {
+    const st = p.instances.get(inst.id);
+    if (!st) {
+      if (inst.source !== "ui") continue;
+      p.instances.set(inst.id, new InstanceState(inst));
+      // ids can be reused after a host is removed
+      deleteHistory(inst.id);
+    } else if (st.inst.source === inst.source && JSON.stringify(st.inst) !== JSON.stringify(inst)) {
+      if (inst.source === "ui") replaceInstance(p, st, inst);
+      else if (st.inst.agent_fingerprint !== inst.agent_fingerprint) replaceInstance(p, st, { ...st.inst, agent_fingerprint: inst.agent_fingerprint });
+    }
+  }
 }
 
 export function removeInstance(id: string) {
@@ -389,7 +455,12 @@ export async function testConnection(body: InstanceInput & { id?: unknown }) {
     o.status === "fulfilled" ? { ok: true, detail: `Ollama ${o.value.version}` } : { ok: false, detail: errText(o.reason) };
   let agentResult: CheckResult | null = null;
   if (probe.agent_url) {
-    if (a.status === "fulfilled" && a.value) {
+    const answer = a.status === "fulfilled" ? a.value : null;
+    const protocol = answer ? agentProtocol(answer.data.protocol) : null;
+    const incompatible = protocol === null ? null : protocolCompat(protocol);
+    if (answer && protocol !== null && incompatible) {
+      agentResult = { ok: false, detail: incompatibleText(protocol, incompatible), fingerprint: answer.fingerprint ?? answer.data.fingerprint ?? null };
+    } else if (a.status === "fulfilled" && a.value) {
       const stats = a.value.data;
       const gpus = stats.nvidia?.gpus?.length ?? 0;
       agentResult = {
@@ -568,9 +639,12 @@ function agentRequest(inst: Instance, method: string, path: string, body: unknow
       reject(e);
     };
     const timer = setTimeout(() => {
-      req.destroy(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
-      // a handshake still in progress isn't the request's socket yet
+      const e = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+      req.destroy(e);
+      // a handshake still in progress isn't the request's socket yet, so destroying the request
+      // reports nothing: reject here, or a host that never finishes the handshake stalls the caller
       socket?.destroy();
+      fail(e);
     }, timeoutMs);
     req.on("error", fail);
     req.end(payload);
@@ -594,6 +668,13 @@ function pinFirstKey(inst: Instance, fingerprint: string) {
 /** Call an agent, and also return the key it presented (https://). */
 export async function agentCall<T = any>(inst: Instance, method: string, path: string, body?: unknown, timeoutMs = 30_000) {
   if (!inst.agent_url) throw new HttpError(400, `${inst.id} has no agent configured`);
+  // an agent on a protocol this dashboard doesn't know may have changed what any other call means
+  const live = paddock().instances.get(inst.id);
+  // except for updating an agent too old for it, whose /update predates the change
+  const allowed = path === "/stats" || path === "/health" || (path === "/update" && live?.agent_incompatible === "update-agent");
+  if (live?.inst === inst && live.agent_incompatible && !allowed) {
+    throw new HttpError(409, live.agent_error ?? "incompatible agent");
+  }
   let r: AgentResponse;
   try {
     r = await agentRequest(inst, method, path, body, timeoutMs);
@@ -638,8 +719,101 @@ export async function expectedRestart<T>(id: string, fn: () => Promise<T>): Prom
   }
 }
 
+// ============================================================================ agent updates (#15)
+/** how long an agent may take to come back with a new version */
+const AGENT_UPDATE_TIMEOUT_S = 10 * 60;
+const AGENT_UPDATE_SHOWN_S = 10 * 60;
+
+/**
+ * Ask an agent to update itself to the newest release on the dashboard's channel. It runs the
+ * installer's updater, which restarts it; the poller follows it from there (followAgentUpdate).
+ */
+export async function startAgentUpdate(id: string): Promise<AgentUpdateRun> {
+  const st = getState(id);
+  const info = st.agentUpdate();
+  if (!info) throw new HttpError(400, `${id} has no agent configured`);
+  if (st.agent_update_run?.state === "running") throw new HttpError(409, "this agent is already being updated");
+  if (!info.can_update) throw new HttpError(409, info.manual_reason ?? "this agent can't be updated from the dashboard");
+  const run: AgentUpdateRun = {
+    state: "running", started: Date.now() / 1000, ended: null, from: st.agent_version, to: null, detail: null, log: [],
+  };
+  // set before the call, so a second request meanwhile is refused
+  st.agent_update_run = run;
+  try {
+    await agent(st.inst, "POST", "/update", { channel: agentChannel(paddock().settings) === "dev" ? "dev" : "stable" }, 30_000);
+  } catch (e) {
+    if (st.agent_update_run === run) st.agent_update_run = null;
+    throw e;
+  }
+  console.log(`[llama-paddock] ${id}: agent update started from ${run.from ?? "an unknown version"}`);
+  return run;
+}
+
+/** Start updating every outdated agent the dashboard can update; the others are listed with the reason. */
+export async function startAgentUpdates() {
+  const started: string[] = [];
+  const skipped: { id: string; detail: string }[] = [];
+  const failed: { id: string; detail: string }[] = [];
+  const todo: string[] = [];
+  for (const [id, st] of paddock().instances) {
+    const info = st.agentUpdate();
+    if (!info?.outdated || info.run?.state === "running") continue;
+    if (info.can_update) todo.push(id);
+    else skipped.push({ id, detail: info.manual_reason ?? "can't be updated from the dashboard" });
+  }
+  const results = await Promise.allSettled(todo.map((id) => startAgentUpdate(id)));
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") started.push(todo[i]);
+    else failed.push({ id: todo[i], detail: r.reason instanceof Error ? r.reason.message : String(r.reason) });
+  });
+  return { started, skipped, failed };
+}
+
+function settle(run: AgentUpdateRun, state: "done" | "failed", detail: string | null, extra: Partial<AgentUpdateRun> = {}) {
+  Object.assign(run, { state, detail, ended: Date.now() / 1000, ...extra });
+}
+
+/** One poll's look at an update in progress: the agent restarts with a new version, or its updater says why not. */
+async function followAgentUpdate(st: InstanceState) {
+  const run = st.agent_update_run!;
+  if (st.agent_version && st.agent_version !== run.from && (st.agent_ok || st.agent_incompatible)) {
+    settle(run, "done", null, { to: st.agent_version });
+    console.log(`[llama-paddock] ${st.inst.id}: agent updated to ${st.agent_version}`);
+    return;
+  }
+  if (Date.now() / 1000 - run.started > AGENT_UPDATE_TIMEOUT_S) {
+    const where = st.agent_platform === "windows" ? "%ProgramData%\\llama-paddock-agent\\update\\update.log on the PC" : "journalctl -u llama-paddock-agent-update on the host";
+    settle(run, "failed", `the agent didn't come back with a new version within 10 minutes: see ${where}`);
+    return;
+  }
+  // restarting, most likely
+  if (!st.agent_ok && !st.agent_incompatible) return;
+  const s = await agent<AgentUpdateStatus>(st.inst, "GET", "/update", undefined, 5000).catch(() => null);
+  if (s?.state === "failed") {
+    settle(run, "failed", `the updater failed${s.result ? ` (${s.result})` : ""}; the agent kept its version`, { log: (s.log ?? []).slice(-20) });
+  } else if (s?.state === "idle") {
+    // the updater finished without restarting the agent: it found nothing newer to install
+    settle(run, "done", "already on the newest release", { to: st.agent_version });
+  }
+}
+
 // ============================================================================ poller
 const AGENT_VERSION_RECHECK_MS = 10 * 60_000;
+
+/** A /stats answer with the parts the dashboard reads unchecked. */
+const statsShaped = (s: AgentStats | null) =>
+  !!s && typeof s.system?.mem === "object" && typeof s.system.net === "object" && Array.isArray(s.nvidia?.gpus) && typeof s.service === "object";
+
+/** Record the protocol an agent reports in /stats; true when this dashboard doesn't support it. */
+function agentSpeaks(st: InstanceState, stats: AgentStats | null): boolean {
+  if (!stats) return false;
+  // also from an incompatible agent: it is what decides whether the dashboard can update it
+  if (stats.platform === "linux" || stats.platform === "windows") st.agent_platform = stats.platform;
+  st.agent_self_update = stats.self_update === true;
+  st.agent_protocol = agentProtocol(stats.protocol);
+  st.agent_incompatible = protocolCompat(st.agent_protocol);
+  return st.agent_incompatible !== null;
+}
 
 async function pollOne(st: InstanceState): Promise<HistoryPoint> {
   const inst = st.inst;
@@ -671,6 +845,17 @@ async function pollOne(st: InstanceState): Promise<HistoryPoint> {
       // unless the pin was changed during this poll
       if (a.reason instanceof AgentKeyMismatch && st.inst === inst) st.agent_key_changed = a.reason.presented;
       if (a.reason instanceof AgentWantsHttps) st.agent_https_fingerprint = a.reason.fingerprint;
+    } else if (agentSpeaks(st, a.value)) {
+      // reachable, but the rest of what it says can't be trusted to mean what this dashboard expects
+      st.agent_ok = false;
+      st.agent_error = incompatibleText(st.agent_protocol!, st.agent_incompatible!);
+      st.stats = null;
+      if (typeof a.value?.version === "string") st.agent_version = a.value.version;
+    } else if (!statsShaped(a.value)) {
+      // the history point, alerts and fit estimates read these parts without checking each time
+      st.agent_ok = false;
+      st.agent_error = "the agent's /stats answer is missing its system, nvidia or service part";
+      st.stats = null;
     } else {
       st.agent_ok = true;
       st.agent_error = null;
@@ -684,6 +869,8 @@ async function pollOne(st: InstanceState): Promise<HistoryPoint> {
       }
     }
   }
+
+  if (st.agent_update_run?.state === "running") await followAgentUpdate(st);
 
   st.updated = Date.now() / 1000;
   const point: HistoryPoint = { t: st.updated, vram: st.ps.reduce((s, m) => s + (m.size_vram || 0), 0), loaded: st.ps.length };
@@ -772,65 +959,129 @@ function syncAllRequests(p: Paddock) {
   }
 }
 
+/**
+ * A host's poll waits at most this long for this round. Every call in it has its own timeout, so this
+ * only catches what those miss; the poll keeps running and the host is skipped until it ends.
+ */
+const POLL_DEADLINE_MS = 30_000;
+
+/** Poll one host for this round: rejects when the poll fails or misses the deadline, and logs why once. */
+function pollRound(st: InstanceState): Promise<HistoryPoint> {
+  st.polling = true;
+  const poll = pollOne(st).finally(() => (st.polling = false));
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${POLL_DEADLINE_MS / 1000} s`)), POLL_DEADLINE_MS);
+  });
+  return Promise.race([poll, late]).then(
+    (point) => {
+      st.poll_error = null;
+      return point;
+    },
+    (e) => {
+      const text = errText(e);
+      if (st.poll_error !== text) console.error(`[llama-paddock] ${st.inst.id}: polling failed:`, e);
+      st.poll_error = text;
+      throw e;
+    },
+  ).finally(() => clearTimeout(timer));
+}
+
+/** Run one step of a round for one host: a failing step is logged and must not stop polling. */
+function hostStep(st: InstanceState, what: string, step: () => void) {
+  try {
+    step();
+  } catch (e) {
+    console.error(`[llama-paddock] ${st.inst.id}: ${what} failed:`, e);
+  }
+}
+
 async function pollLoop(p: Paddock) {
   let maintained = 0;
   for (let round = 0; ; round++) {
     const started = Date.now();
-    const polled = [...p.instances.values()];
-    const results = await Promise.allSettled(polled.map(pollOne));
-    // skip hosts that were removed or re-pointed while the poll was in flight
-    const rows: [string, HistoryPoint][] = [];
-    const observed: InstanceState[] = [];
-    results.forEach((r, i) => {
-      if (r.status === "fulfilled" && p.instances.get(polled[i].inst.id) === polled[i]) {
-        rows.push([polled[i].inst.id, r.value]);
-        observed.push(polled[i]);
-      }
-    });
-    // a poll that is late by a few intervals (plus slack for hosts that time out) is a gap in observation
-    const gapAfter = 3 * p.settings.poll_interval + 30;
-    const changes = observed.map((st) => observe(st, gapAfter));
-    observed.forEach((st, i) => trackModels(st, changes[i].events));
     try {
-      recordModelSizes(observed.flatMap(newSizes));
+      maintained = await pollAll(p, round, started, maintained);
     } catch (e) {
-      console.error("[llama-paddock] saving model sizes failed:", e);
-    }
-    for (const st of observed) {
-      if (wantsGpuEvidence(st)) void refreshGpuEvidence(st);
-      refreshModelState(st, p.settings.poll_interval);
-    }
-    if (round % REQUESTS_EVERY_POLLS === REQUESTS_EVERY_POLLS - 1) syncAllRequests(p);
-    for (const st of observed) refreshSecurityProbe(st, round);
-    try {
-      evaluateAlerts([...observed.map(polledHost), polledDashboard()], [...p.instances.keys(), DASHBOARD_TARGET], gapAfter);
-    } catch (e) {
-      console.error("[llama-paddock] evaluating alert rules failed:", e);
-    }
-    try {
-      recordObservations(changes.map((c) => c.span), changes.flatMap((c) => c.events));
-    } catch (e) {
-      console.error("[llama-paddock] saving host events failed:", e);
-      // these changes weren't stored, so start over: the next poll opens new spans with the state as found
-      for (const st of observed) st.observed = null;
-    }
-    try {
-      recordSamples(rows);
-      if (started - maintained >= MAINTAIN_EVERY_MS) {
-        maintained = started;
-        maintainHistory(p.settings.history_retention_days);
-        try {
-          trimAudit(p.settings.audit_retention_days);
-        } catch (e) {
-          console.error("[llama-paddock] trimming the audit log failed:", e);
-        }
-      }
-    } catch (e) {
-      console.error("[llama-paddock] saving metric history failed:", e);
+      // the loop is the only thing that polls: whatever went wrong, the next round must still run
+      console.error("[llama-paddock] a polling round failed:", e);
     }
     const wait = Math.max(500, p.settings.poll_interval * 1000 - (Date.now() - started));
     await new Promise((r) => setTimeout(r, wait));
   }
+}
+
+/** One polling round; returns when history was last maintained. */
+async function pollAll(p: Paddock, round: number, started: number, maintained: number): Promise<number> {
+  const polled = [...p.instances.values()].filter((st) => !st.polling);
+  const results = await Promise.allSettled(polled.map(pollRound));
+  // skip hosts that were removed or re-pointed while the poll was in flight
+  const rows: [string, HistoryPoint][] = [];
+  const observed: InstanceState[] = [];
+  const changes: ReturnType<typeof observe>[] = [];
+  // a poll that is late by a few intervals (plus slack for hosts that time out) is a gap in observation
+  const gapAfter = 3 * p.settings.poll_interval + 30;
+  results.forEach((r, i) => {
+    const st = polled[i];
+    if (r.status !== "fulfilled" || p.instances.get(st.inst.id) !== st) return;
+    hostStep(st, "recording what changed", () => {
+      const c = observe(st, gapAfter);
+      trackModels(st, c.events);
+      rows.push([st.inst.id, r.value]);
+      observed.push(st);
+      changes.push(c);
+    });
+  });
+  try {
+    recordModelSizes(observed.flatMap(newSizes));
+    saved("model_sizes");
+  } catch (e) {
+    saveFailed("model_sizes", e);
+  }
+  for (const st of observed) {
+    hostStep(st, "reading model details", () => {
+      if (wantsGpuEvidence(st)) void refreshGpuEvidence(st);
+      refreshModelState(st, p.settings.poll_interval);
+    });
+  }
+  if (round % REQUESTS_EVERY_POLLS === REQUESTS_EVERY_POLLS - 1) {
+    try {
+      syncAllRequests(p);
+    } catch (e) {
+      console.error("[llama-paddock] reading request logs failed:", e);
+    }
+  }
+  for (const st of observed) hostStep(st, "the security probe", () => refreshSecurityProbe(st, round));
+  try {
+    evaluateAlerts([...observed.map(polledHost), polledDashboard()], [...p.instances.keys(), DASHBOARD_TARGET], gapAfter);
+  } catch (e) {
+    console.error("[llama-paddock] evaluating alert rules failed:", e);
+  }
+  try {
+    recordObservations(changes.map((c) => c.span), changes.flatMap((c) => c.events));
+    saved("events");
+  } catch (e) {
+    saveFailed("events", e);
+    // these changes weren't stored, so start over: the next poll opens new spans with the state as found
+    for (const st of observed) st.observed = null;
+  }
+  try {
+    recordSamples(rows);
+    if (started - maintained >= MAINTAIN_EVERY_MS) {
+      maintained = started;
+      maintainHistory(p.settings.history_retention_days);
+      try {
+        trimAudit(p.settings.audit_retention_days);
+        saved("audit");
+      } catch (e) {
+        saveFailed("audit", e, "trimming the audit log");
+      }
+    }
+    saved("history");
+  } catch (e) {
+    saveFailed("history", e);
+  }
+  return maintained;
 }
 
 // ============================================================================ security checks
@@ -1101,8 +1352,9 @@ function persistJob(job: Job) {
   job.savedAt = Date.now();
   try {
     saveJob({ info: jobInfo(job), path: job.path, body: job.body });
+    saved("jobs");
   } catch (e) {
-    console.error(`[llama-paddock] saving job ${job.id} failed:`, e);
+    saveFailed("jobs", e, `saving job ${job.id}`);
   }
 }
 

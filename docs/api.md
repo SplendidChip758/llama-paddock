@@ -1,6 +1,6 @@
 # API reference
 
-The dashboard exposes the JSON endpoints used by its UI. Paths below are relative to the dashboard URL, for example `http://192.168.30.100:8080`. These APIs are pre-1.0 and may change; use the documentation matching your installed version.
+The dashboard exposes the JSON endpoints used by its UI. Paths below are relative to the dashboard URL, for example `http://192.168.30.100:8080`. Before 1.0, they can change between minor releases, so use the documentation of your installed version. From 1.0, the documented endpoints are stable within a major version: fields and endpoints can be added, but documented ones keep their names, types and meaning (see [Supported upgrades](operations.md#supported-upgrades)). CI checks that every documented `GET` endpoint still answers with the fields the newest stable release had.
 
 ## Authentication
 
@@ -19,7 +19,8 @@ The browser uses a session cookie. Scripts, Home Assistant and cron jobs use an 
 | GET | `/api/auth/me` | `{auth, username, role, must_change, min_password}` when auth is enabled; `{auth: false, role: "admin"}` otherwise. With a token, `{auth, username, role, must_change, token: {id, kind, name, scopes}}`, where `scopes` is what the token may do now |
 | POST | `/api/auth/password` | `{current, password}`; `current` is optional during the forced first-login change |
 | POST | `/api/auth/logout` | Clears the session cookie |
-| GET | `/api/healthz` | `{ok, version}`; no login required |
+| GET | `/api/healthz` | `{ok, version, agent_protocol: {min, max}, storage_ok}`: the dashboard's version, the [agent protocols](#agent-protocol) it supports, and `storage_ok: false` while it fails to save to its database (details in `/api/storage`); no login required |
+| GET | `/api/storage` | `{failures}`: what the dashboard is failing to save to `paddock.db` right now, oldest first; empty when every write works. Each is `{area, label, loss, error, since, last, count}`: `area` is `history`, `events`, `alerts`, `requests`, `audit`, `jobs`, `benchmarks` or `model_sizes`, `loss` says what is lost meanwhile, `since` and `last` are the first and latest failure (unix seconds). An area clears on its next successful write |
 | GET | `/metrics` | Prometheus metrics; needs the scrape token instead of a login, and is off unless configured. See [Prometheus](prometheus.md) |
 
 `PADDOCK_AUTH=off` disables dashboard authentication, and every request has admin rights. Only use it when another layer protects access. See [Login](configuration.md#login). Unauthenticated API requests normally return 401, and failed requests use a JSON `detail` field.
@@ -86,13 +87,24 @@ Admins only, with a session or a token whose user is an admin; 403 for viewers. 
 |---|---|---|
 | GET | `/api/audit` | `{entries, next, users, instances}`, newest first. Each entry is `{id, t, user, credential, credential_id, ip, action, instance, instance_name, target, detail}`. Filters: `?user=`, `?instance=` (a host id) and `?action=`, either one action such as `model.delete` or a group such as `model`. `limit` is 1–500 (default 100); pass `next` as `?before=` for older entries, until it is `null`. `users` and `instances` list who and which hosts appear in the log, for filters |
 
-`user` is `null` with `PADDOCK_AUTH=off` and for a failed sign-in to an account that doesn't exist. `credential` and `credential_id` name the API token a change came with, or are `null` for a browser. `instance_name` is the host's name at the time, so it survives the host being renamed or removed. The actions are `auth.login`, `auth.login_failed`, `auth.password`, `user.add`, `user.role`, `user.reset`, `user.remove`, `token.create`, `token.revoke`, `host.add`, `host.edit`, `host.remove`, `host.agent_https`, `host.agent_key`, `ollama.restart`, `ollama.gpu_fix`, `env.change`, `model.pull`, `model.create`, `model.upload`, `model.copy`, `model.delete`, `model.load`, `model.unload`, `job.cancel`, `alert.rules`, `alert.channels`, `alert.silence`, `alert.unsilence`, `benchmark.start`, `benchmark.cancel`, `benchmark.delete` and `settings.client_names`. New actions may be added.
+`user` is `null` with `PADDOCK_AUTH=off` and for a failed sign-in to an account that doesn't exist. `credential` and `credential_id` name the API token a change came with, or are `null` for a browser. `instance_name` is the host's name at the time, so it survives the host being renamed or removed. The actions are `auth.login`, `auth.login_failed`, `auth.password`, `user.add`, `user.role`, `user.reset`, `user.remove`, `token.create`, `token.revoke`, `host.add`, `host.edit`, `host.remove`, `host.agent_https`, `host.agent_key`, `ollama.restart`, `ollama.gpu_fix`, `env.change`, `model.pull`, `model.create`, `model.upload`, `model.copy`, `model.delete`, `model.load`, `model.unload`, `job.cancel`, `alert.rules`, `alert.channels`, `alert.silence`, `alert.unsilence`, `benchmark.start`, `benchmark.cancel`, `benchmark.delete`, `settings.client_names`, `security.dismiss`, `security.undismiss`, `security.fix`, `config.export` and `config.import`. New actions may be added.
+
+## Configuration export
+
+Admins with a browser session only: an API token gets 403, since an export holds every secret and an import adds accounts. With `PADDOCK_AUTH=off`, anyone who reaches the dashboard can use them. What an export holds and how an import merges are described under [Operations](operations.md#configuration-export).
+
+| Method | Path | Body / result |
+|---|---|---|
+| POST | `/api/config/export` | `{passphrase, password}` or `{unencrypted: true, password}` → the export file as a download (`Content-Disposition: attachment`). `password` is the admin's own; 400 when it's wrong or the passphrase is shorter than 12 characters |
+| POST | `/api/config/import` | `{file, passphrase, sections, dry_run}` → `{export, items, counts, applied, written}`, plus `signed_out` after an import. `file` is the export's JSON; `passphrase` is `null` for an unencrypted one; `sections` limits it (default all, see below). With `dry_run: true` nothing is written. 400 for a wrong passphrase, a damaged file or one from a newer version |
+
+`sections` are `hosts`, `users`, `tokens`, `rules`, `channels`, `clients`, `dismissals` and `config`. `export` is `{app_version, created, source, encrypted}`. Each item is `{section, key, label, action, reason}` with `action` `add`, `replace` or `skip`, and `reason` saying why one is skipped. `counts` is `{add, replace, skip}`. `signed_out` is `true` when the import replaced the signed-in account. An admin who hasn't replaced the initial password yet may import too, so a fresh install can start from an export.
 
 ## Hosts
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/api/instances` | `{poll_interval, instances}` with latest status, stats, loaded models, the Ollama `version` and the `agent_version` (`null` if unknown). Each loaded model has `split` and, once its `/api/show` has been read, `context`; each host has `gpu_check` and `reload_churn`. See [Context and reloads](context-and-reloads.md) |
+| GET | `/api/instances` | `{poll_interval, instances}` with latest status, stats, loaded models, the Ollama `version`, the `agent_version` and `agent_protocol` (`null` if unknown), `agent_incompatible` (`update-agent`, `update-dashboard` or `null`; see [Agent protocol](#agent-protocol)), and `agent_update` (see [Agent updates](#agent-updates)). Each loaded model has `split` and, once its `/api/show` has been read, `context`; each host has `gpu_check` and `reload_churn`. See [Context and reloads](context-and-reloads.md) |
 | GET | `/api/instances/{id}/history` | Recent samples or a requested range; see [History](#history) |
 | GET | `/api/instances/{id}/events` | Availability and model load events over a range; see [Events](#events) |
 | GET | `/api/instances/{id}/requests?range=…` | The host's requests from Ollama's log; see [Requests](#requests) |
@@ -103,12 +115,17 @@ Admins only, with a session or a token whose user is an admin; 403 for viewers. 
 | GET | `/api/uptime?range=…` | `{range, hosts}`: every host's `coverage` and, for `ollama` and `agent`, `up_pct` and the number of `outages` |
 | POST | `/api/instances` | Host fields below → `{id}` (201) |
 | PUT | `/api/instances/{id}` | Host fields below → `{id}` |
-| DELETE | `/api/instances/{id}` | Removes a UI-defined host and its stored metric history, events and alert transitions; its firing alerts resolve |
+| DELETE | `/api/instances/{id}` | Removes a UI-defined host and its stored metric history, events and alert transitions; its active alerts resolve |
 | POST | `/api/test-connection` | Host fields plus optional existing `id` → separate `ollama` and `agent` results; `agent.fingerprint` is the key the agent presented (`https://`) or reports (`http://`) |
 | POST | `/api/instances/{id}/agent-key` | `{fingerprint}` → pins that key for an `https://` agent, e.g. after its key was replaced; 409 when `config.yaml` sets it |
 | GET | `/api/instances/{id}/gpu-check` | `{check}`: the [GPU check](gpu-check.md) as of the last poll, the same as `gpu_check` in `/api/instances`; `null` without an agent, an NVIDIA GPU or Ollama answering |
 | POST | `/api/instances/{id}/gpu-check` | Reads Ollama's log and settings again → `{check}` |
 | POST | `/api/instances/{id}/gpu-check/fix` | `{action}`: `restart` or `reload_uvm` (Linux agents from 0.8.0, as root, outside a container) → the agent's `{ok, stderr}` |
+| POST | `/api/instances/{id}/agent-update` | Starts updating the host's agent to the newest release → the update `run` (below); 409 when it's already running or the dashboard can't update this agent |
+| POST | `/api/agent-updates` | Starts updating every outdated agent the dashboard can update → `{started, skipped, failed}`: host ids, and `{id, detail}` for the agents skipped (they need updating on the host) or that refused |
+| GET | `/api/agent-releases` | `{channel, platforms}`: the release channel agents are compared with (`stable`, `dev` or `off`), and per platform (`linux`, `windows`) the `latest` version, when it was `checked`, the last `error` and the releases page `url`. `?refresh=1` asks GitHub again first, at most once a minute |
+| GET | `/api/dashboard-update` | Whether a newer dashboard is out and how this install updates; see [Dashboard updates](#dashboard-updates). `?refresh=1` asks GitHub again first, at most once a minute |
+| POST | `/api/dashboard-update` | Asks the installer's updater for something → the same as GET. `{version}` (or `{action: "update", version}`): update to the newest release (`latest`). `{action: "rollback", backup}`: roll back the update in `history` with that backup. `{action: "channel", channel}`: `stable` or `dev`. `{action: "auto", enabled}`: automatic updates, stable channel only. Admins only. 409 for Docker and other installs, when the installer's updater isn't set up, when an update is already under way, or when the action doesn't apply (`update_check` off, a backup that is gone) |
 | POST | `/api/instances/{id}/agent-https` | Switches a UI host's `http://` agent URL to `https://`, pinning the key the agent reports → `{id, agent_url, agent_fingerprint}`; 409 for `config.yaml` hosts or agents that don't report a key |
 
 Host fields are `name`, `ollama_url`, `ollama_proxy_key`, `agent_url`, `agent_token`, `agent_fingerprint` and `tags`. `agent_fingerprint` applies to `https://` agent URLs: `SHA256:<base64>` as the agent installer prints it (bare base64 and hex are accepted too). Blank pins the key the agent presents on the first connection; omitted keeps the stored pin. `ollama_url` is required. `tags` accepts an array or comma-separated string. Use the ID returned by creation or listed in `/api/instances` in later requests.
@@ -203,16 +220,16 @@ Events follow `history_retention_days`. When an observed span is older than the 
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/api/alerts` | `{active, store_error}`: alerts that are pending or firing, and the last error saving transitions (`null` when fine) |
+| GET | `/api/alerts` | `{active, store_error}`: alerts that are pending or active, and the last error saving transitions (`null` when fine) |
 | GET | `/api/alerts/rules` | `{rules}` |
-| PUT | `/api/alerts/rules` | `{rules}` → `{rules}`; replaces the whole list. Rules left out are deleted, and their firing alerts resolve |
+| PUT | `/api/alerts/rules` | `{rules}` → `{rules}`; replaces the whole list. Rules left out are deleted, and their active alerts resolve |
 | GET | `/api/alerts/channels` | `{channels}`: [notification channels](alerts.md#notifications), without their secrets |
 | PUT | `/api/alerts/channels` | `{channels}` → `{channels}`; replaces the whole list. A blank `url`, `token` or `email.password` keeps the stored one |
 | POST | `/api/alerts/channels/test` | `{channel}` → `{ok, detail}`: sends a test message with these settings, saved or not; with an existing `id`, blank secrets use the stored ones |
 | GET | `/api/alerts/silences` | `{silences}` in force |
 | POST | `/api/alerts/silences` | `{rule, instance, subject, duration_s, note}` → `{silence}` (201); see below |
 | DELETE | `/api/alerts/silences/{id}` | Ends a silence or acknowledgement early |
-| GET | `/api/alerts/transitions?after=…&limit=…` | `{transitions}` in order: alerts firing and resolving after the transition id `after`, or else the latest `limit` (1–1000, default 200) |
+| GET | `/api/alerts/transitions?after=…&limit=…` | `{transitions}` in order: alerts starting and resolving after the transition id `after`, or else the latest `limit` (1–1000, default 200) |
 
 A rule is `{id, name, kind, enabled, threshold, for_s, clear_s, hosts, channels}`:
 
@@ -221,7 +238,7 @@ A rule is `{id, name, kind, enabled, threshold, for_s, clear_s, hosts, channels}
 | `id` | Letters, digits, `_`, `.` or `-`. Omit it for a new rule to get one made from the name. Keep it when editing: alerts belong to the rule's ID |
 | `kind` | `gpu_temp` (°C), `vram` (%), `disk` (%), `host_unreachable`, `agent_unreachable`, `ollama_crash`, `gpu_lost`, `context_short`, `reload_churn` (loads per hour, at most 10000) or `insecure`; see [Alerts](alerts.md#rules) |
 | `threshold` | Above 0, at most 150 for `gpu_temp` and 100 for the percentages; `null` for the kinds without one |
-| `for_s`, `clear_s` | Whole seconds, 0 to 86400: how long the condition has to hold before firing, and be gone before resolving |
+| `for_s`, `clear_s` | Whole seconds, 0 to 86400: how long the condition has to hold before the alert starts, and be gone before resolving |
 | `hosts` | Host IDs, or `null` for every host including ones added later |
 | `channels` | Channel IDs to notify, `null` (or left out) for every channel including ones added later, or `[]` for none |
 | `enabled` | `false` keeps the rule without checking it |
@@ -232,7 +249,7 @@ A silence is `{id, created, rule, instance, subject, until, until_resolved, note
 
 A channel is `{id, name, type, enabled, send_resolved, url, token, email}`, with `type` `webhook`, `discord`, `slack` or `email`. `url` is for the first three, `token` (sent as `Authorization: Bearer`) for `webhook` only, and `email` is `{host, port, security, username, password, from, to}` with `security` `starttls` (default), `tls` or `none`. `clear_token: true` and `email.clear_password: true` remove a stored secret. Responses leave the secrets out: they show `url_hint` (the URL up to its host), `has_token` and `email.has_password`, plus `status`: `{last_ok, last_error, last_error_at, queued}` since the dashboard started. The JSON the generic webhook receives is described under [Notifications](alerts.md#the-webhooks-json).
 
-A transition is `{id, t, rule, name, kind, instance, subject, state, value, detail, flapping}` with `state` `firing` or `resolved`. The rule's name and kind are copied, so they stay readable after the rule changes. Poll with `after` set to the last `id` you saw to follow new transitions. Transitions follow `history_retention_days`, except the latest one of an alert that is still firing.
+A transition is `{id, t, rule, name, kind, instance, subject, state, value, detail, flapping}` with `state` `firing` or `resolved`. The rule's name and kind are copied, so they stay readable after the rule changes. Poll with `after` set to the last `id` you saw to follow new transitions. Transitions follow `history_retention_days`, except the latest one of an alert that is still active.
 
 ## Security checks
 
@@ -240,11 +257,11 @@ A transition is `{id, t, rule, name, kind, instance, subject, state, value, deta
 |---|---|---|
 | GET | `/api/security` | `{targets, failing, dismissed}`: the [security checks](security-checks.md) of the dashboard and each host, and how many fail or are dismissed |
 | GET | `/api/security/dismissals` | `{dismissals}` |
-| POST | `/api/security/dismissals` | `{instance, check, note}` → `{dismissal}` (201): the check fails on purpose. `note` is required (at most 200 characters); dismissing again replaces it |
+| POST | `/api/security/dismissals` | `{instance, check}` → `{dismissal}` (201): the check fails on purpose |
 | DELETE | `/api/security/dismissals/{instance}/{check}` | Counts a dismissed check again (404 if it isn't dismissed) |
 | POST | `/api/security/fix` | `{check: "data_files"}` → `{changed, failed}`: sets the data directory to 700 and its files to 600 |
 
-A target is `{instance, name, checks}`, with `instance` a host ID or `@dashboard` for the dashboard itself. A check is `{id, label, state, detail, fix, dismissal}`. `id` is `ollama_open`, `agent_http` or `agent_token` for hosts (the agent ones only for hosts with an agent), and `default_password`, `dashboard_http`, `data_files` or `api_tokens` for the dashboard (the password and token ones only with the login on). `state` is `pass`, `fail`, `unknown` or `dismissed`. `fix` is `null` or `{label}` with one of `href` (a dashboard page), `doc` (a page under `docs/` with its anchor) or `action` (`switch_https` or `chmod_data`, which the dashboard can apply). `dismissal` is `{instance, check, note, user, t}` or `null`. `GET /api/instances` also returns `security: {failing, dismissed}`.
+A target is `{instance, name, checks}`, with `instance` a host ID or `@dashboard` for the dashboard itself. A check is `{id, label, state, detail, fix, dismissal}`. `id` is `ollama_open`, `agent_http` or `agent_token` for hosts (the agent ones only for hosts with an agent), and `default_password`, `dashboard_http`, `data_files` or `api_tokens` for the dashboard (the password and token ones only with the login on). `state` is `pass`, `fail`, `unknown` or `dismissed`. `fix` is `null` or `{label}` with one of `href` (a dashboard page), `doc` (a page under `docs/` with its anchor) or `action` (`switch_https` or `chmod_data`, which the dashboard can apply). `dismissal` is `{instance, check, user, t}` or `null`. `GET /api/instances` also returns `security: {failing, dismissed}`.
 
 ## Models and jobs
 
@@ -353,14 +370,50 @@ Read the current `managed` map, modify that map, and send the complete result ba
 
 This saves the settings without restarting Ollama. Verify them in the Environment tab, then use **Restart Ollama** when ready to apply them. Avoid concurrent environment edits while reading and writing: this sequence does not detect another user's changes. To intentionally remove a managed variable on the allowlist, omit it from the full map.
 
+### Agent updates
+
+Each host in `/api/instances` has `agent_update` (`null` without an agent):
+
+| Field | Meaning |
+|---|---|
+| `platform` | `linux` or `windows`, as the agent reports it; `null` until it answers |
+| `latest` | The newest agent release for that platform on the dashboard's channel ([`agent_updates`](configuration.md)); `null` when unknown or when the check is off |
+| `outdated` | The agent runs an older version than `latest` |
+| `can_update` | The dashboard can update it. Linux agents from 0.10.0 that the installer set up can, and Windows agents from 0.10.0 run by their service; older agents are updated on the host |
+| `manual_reason` | Why the dashboard can't, when it can't |
+| `run` | The update started from the dashboard: `{state, started, ended, from, to, detail, log}`. `state` is `running`, `done` or `failed`; `detail` says why it failed, or that the agent already was on the newest release; `log` is the end of the updater's output after a failure. A finished update is shown for 10 minutes, a failed one until the next attempt |
+
+The dashboard asks GitHub for the agent releases every 6 hours (every 30 minutes after a failure) and keeps the last answer. An update runs on the host. A Linux agent starts its installer's `update-llama-paddock-agent` with the dashboard's channel; a Windows agent downloads the setup and runs it silently, and puts the previous version back if that fails. Both check the release against its `SHA256SUMS`, keep the token and key, and restart the agent. Ollama keeps running. Starting updates is logged in the [audit log](#audit-log) as `host.agent_update`.
+
+### Dashboard updates
+
+`GET /api/dashboard-update` returns:
+
+| Field | Meaning |
+|---|---|
+| `current` | The running version |
+| `channel` | `stable` or `dev` (prereleases and stable releases): the installer's channel, or for other installs `dev` for a prerelease build |
+| `check` | `false` when [`update_check`](configuration.md#dashboard-settings) is off: GitHub isn't asked, and `latest` is `null` |
+| `latest`, `available` | The newest release on the channel when it is newer than `current`, else `null` and `false`. Only releases with `SHA256SUMS` and a dashboard tarball count |
+| `releases` | Releases newer than `current`, newest first, at most 10: `{version, notes, url, published}`, with `notes` in Markdown as GitHub has them |
+| `checked`, `error` | When GitHub last answered (unix seconds), and the last error. The answer is kept for 6 hours, or retried after 30 minutes on an error |
+| `url` | The releases page |
+| `method` | `installer`, `docker` or `other` |
+| `can_update` | `POST` can start an update: an installer install with the updater set up |
+| `auto_update` | Automatic updates are on (installer installs; `null` elsewhere) |
+| `run` | The last run, from the updater's status: `{state, action, version, from, started, finished, message, backup, by, log, phase}`. `state` is `requested` (waiting for the updater), `running`, `done`, `failed` or `rolled_back`; `action` is `update`, `rollback`, `channel` or `automatic`; `backup` names the pre-update backup; `by` is a username, `automatic` or `terminal`; `log` is the end of the updater's output; `phase` says where a running update is: `verify`, `backup`, `install` or `health` |
+| `history` | Finished runs, newest first, at most 50: the same fields as `run` without `log` and `phase`, plus `can_roll_back`: its pre-update backup is still kept and its `from` is older than `current` |
+
+See [Updating the dashboard](operations.md#updating-the-dashboard) for what the updater does. The audit log records `dashboard.update`, `dashboard.rollback`, `dashboard.channel` and `dashboard.auto_update`.
+
 ## Agent API
 
 The agent listens separately, normally on port 11435, for HTTPS and (unless `PADDOCK_AGENT_HTTP=off`) plain HTTP. All endpoints except `/health` require `Authorization: Bearer <agent-token>`. The dashboard sends this header using the token stored for the host, after checking the agent's key on `https://`. Agents from 0.7.0 on add `fingerprint`, the SHA-256 of their key, to `/health` and `/stats`. With plain HTTP off, an HTTP request gets 426 with `{detail, fingerprint}`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/health` | Agent version, platform and hostname; unauthenticated |
-| GET | `/stats` | Agent version, platform, host, NVIDIA GPU and Ollama process stats |
+| GET | `/health` | Agent version, [protocol](#agent-protocol), platform and hostname; unauthenticated |
+| GET | `/stats` | Agent version, [protocol](#agent-protocol), platform, host, NVIDIA GPU and Ollama process stats |
 | GET | `/env` | Environment state, including the `allowed` names (agents from 0.6.0) |
 | PUT | `/env` | `{vars, restart?}`; replace managed variables on the allowlist, removing omitted ones; preserve variables outside the list. Restarts unless `restart` is `false`. See [preserving settings](#preserve-existing-environment-settings) |
 | POST | `/service/restart` | Restart Ollama |
@@ -368,6 +421,18 @@ The agent listens separately, normally on port 11435, for HTTPS and (unless `PAD
 | GET | `/gpu-check` | `{ts, platform, log, nvidia_uvm?}`: the GPU-related lines of Ollama's log since it last started (`log.lines`, and `log.error` when it can't be read), and on Linux the `nvidia_uvm` state (agents from 0.8.0) |
 | GET | `/runner-starts?since=…` | `{ts, starts}`: the times (unix seconds, the agent's clock) Ollama logged a model runner starting since `since` (at most a day back; default an hour), and `error` when the log can't be read (agents from 0.8.0) |
 | POST | `/gpu/reload-uvm` | Linux, as root, outside a container: stops Ollama, reloads `nvidia_uvm` and starts Ollama → `{ok, steps, stderr}`; 409 where it can't. The Windows agent answers 400 (agents from 0.8.0) |
+| GET | `/update` | `{state, result?, log?}`: the agent updater's last run, `idle`, `running` or `failed`; a failed run says why in `result` (on Linux, systemd's result) and has the end of the updater's output in `log` (agents from 0.10.0) |
+| POST | `/update` | `{channel}`: `stable` (default) or `dev`. Updates to the newest release on that channel, which restarts the agent → `{ok, channel}`; 409 while one is running or when the agent can't update itself. Linux: starts `update-llama-paddock-agent` as the transient unit `llama-paddock-agent-update`. Windows: the service downloads and checks the setup, and runs it from outside the service. Agents that can do this report `self_update: true` in `/health` and `/stats` (agents from 0.10.0) |
 | GET | `/requests?since=…` | `{requests, until, more, skipped}`: the request lines in Ollama's log after `since` (unix seconds), at most 5000. A log file has whole-second times, so agents reading one (Windows, `PADDOCK_OLLAMA_LOG`) also return the lines from the second `since` falls in; drop the ones you already have. Ask again from `until` while `more` is true; `skipped` counts lines in an unknown format (agents from 0.8.0) |
+
+### Agent protocol
+
+Agents report `protocol`, a whole number, in `/health` and `/stats` (agents from 0.10.0; older ones speak protocol 1 and leave it out). It is separate from the agent's version. It only goes up when the agent API changes in a way an older dashboard can't follow, such as a route or field removed or changing meaning. Fixes and new optional fields don't change it, and a dashboard keeps working with agents that lack them.
+
+Each dashboard supports a range of protocols, shown in `/api/healthz` as `agent_protocol`. This dashboard supports protocol 1, which every agent released so far speaks.
+
+An agent outside that range is still polled, but the dashboard uses nothing else it reports and makes no other calls to it, which return 409. The host shows **agent incompatible**, `agent_incompatible` in `/api/instances` says what to update (`update-agent` or `update-dashboard`), and the agent counts as down for alerts and metrics until it's back in range. In any protocol, `/health` and `/stats` keep `version` and `protocol`, so a dashboard can always tell what it is talking to.
+
+Upgrade the dashboard first when a new release changes the protocol. A newer dashboard supports the older protocols too, while an agent on a newer protocol stops being used by an older dashboard.
 
 Both agents implement these routes. Installation and configuration: [Linux](agent-linux.md) · [Windows](agent-windows.md).

@@ -25,7 +25,18 @@
 #   PADDOCK_TUI=0     plain text prompts instead of whiptail dialogs
 #   PADDOCK_UNINSTALL=1  remove the dashboard instead (same as uninstall-llama-paddock)
 #   PADDOCK_PURGE=1   with PADDOCK_UNINSTALL: also delete config, saved hosts and login
+#   PADDOCK_CHANNEL   latest | dev: the channel update-llama-paddock follows afterwards, when
+#                     PADDOCK_VERSION is a tag (default: the tag's own channel). The dashboard's
+#                     updater sets it, so an update from the dashboard never switches channel
+#   PADDOCK_NO_DOWNGRADE=1  never install a release older than the installed one: switch the
+#                     channel only (the newer release stays until the channel catches up)
+#   PADDOCK_RESTORE_BACKUP  a pre-update backup (paddock-backup list) to restore after installing
+#                     PADDOCK_VERSION: rolls an update back to the version and data from before it
 #   CT_OS, CT_ID, CT_PASSWORD, CT_ROOT_SSH, CT_SSH_KEY, CT_IP, …  preset the Proxmox settings
+#   For tests (CI runs real updates against a fake GitHub); update-llama-paddock keeps them:
+#   PADDOCK_GITHUB_API  the GitHub API releases are read from (default: https://api.github.com)
+#   PADDOCK_SELF_URL    where update-llama-paddock downloads this script from (default: the
+#                     PADDOCK_BRANCH copy on raw.githubusercontent.com)
 set -euo pipefail
 
 REPO="${PADDOCK_REPO:-SplendidChip758/llama-paddock}"
@@ -33,7 +44,8 @@ BRANCH="${PADDOCK_BRANCH:-main}"
 VERSION="${PADDOCK_VERSION:-latest}"
 [[ $VERSION == stable ]] && VERSION=latest
 PORT="${PADDOCK_PORT:-8080}"
-SELF_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/install/dashboard.sh"
+SELF_URL="${PADDOCK_SELF_URL:-https://raw.githubusercontent.com/${REPO}/${BRANCH}/install/dashboard.sh}"
+GITHUB_API="${PADDOCK_GITHUB_API:-https://api.github.com}"
 APP_DIR=/opt/llama-paddock
 CFG_DIR=/etc/llama-paddock
 DATA_DIR=/var/lib/llama-paddock
@@ -177,6 +189,7 @@ is_prerelease() { [[ $VERSION == dev || $VERSION == v*-* ]]; }
 # (a prerelease tag counts as the prerelease channel, a stable tag as stable)
 CHANNEL=latest
 is_prerelease && CHANNEL=dev
+case ${PADDOCK_CHANNEL-} in latest | stable) CHANNEL=latest ;; dev) CHANNEL=dev ;; esac
 
 prerelease_notice() {
   local text="You are installing a PRERELEASE of llama-paddock (${VERSION}, from the ${BRANCH} branch).
@@ -508,13 +521,17 @@ ensure_deps() {
   if (( ${#need[@]} )) || [[ -z $have ]] || ! version_ge "$have" "$NODE_MIN"; then
     command -v apt-get >/dev/null || die "missing ${need[*]:-} Node.js >= $NODE_MIN and no apt-get — install them yourself, or use Docker"
   fi
+  local updated=""
   if (( ${#need[@]} )); then
     msg_info "Installing ${need[*]}"
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" >/dev/null
+    updated=1
   fi
 
   if [[ -z $have ]] || ! version_ge "$have" "$NODE_MIN"; then
     msg_info "Installing Node.js 22 (NodeSource)${have:+ — found $have, need >= $NODE_MIN}"
+    # a fresh system can have empty package lists even with curl and tar installed
+    [[ -n $updated ]] || apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gnupg >/dev/null
     quiet bash -o pipefail -c "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -" \
       || die "NodeSource setup failed"
@@ -523,10 +540,10 @@ ensure_deps() {
   msg_ok "Node.js $(node -p 'process.versions.node')"
 }
 
-# Sets RELEASE_TAG and ASSET_URL from the GitHub API (empty if there is no release)
+# Sets RELEASE_TAG, ASSET_URL and SUMS_URL from the GitHub API (empty if there is no release)
 resolve_release() {
-  RELEASE_TAG=""; ASSET_URL=""
-  local api="https://api.github.com/repos/${REPO}/releases"
+  RELEASE_TAG=""; ASSET_URL=""; SUMS_URL=""
+  local api="${GITHUB_API}/repos/${REPO}/releases"
   case $VERSION in
     latest) api+="/latest" ;;
     dev) api+="?per_page=30" ;;  # prereleases included
@@ -535,7 +552,7 @@ resolve_release() {
   local json; json=$(curl -fsSL -H "Accept: application/vnd.github+json" "$api" 2>/dev/null) || return 0
   # The list isn't reliably newest first (it once put v0.8.0-dev.10 after dev.8), so pick
   # the highest version, not the first entry
-  read -r RELEASE_TAG ASSET_URL < <(node -e '
+  read -r RELEASE_TAG ASSET_URL SUMS_URL < <(node -e '
     let r = JSON.parse(require("fs").readFileSync(0, "utf8"));
     const ver = (t) => {
       const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(t || "");
@@ -557,7 +574,8 @@ resolve_release() {
         .sort((x, y) => cmp(ver(y.tag_name), ver(x.tag_name)))[0] || {};
     }
     const a = (r.assets || []).find((x) => /^llama-paddock-dashboard-.*\.tar\.gz$/.test(x.name));
-    console.log(r.tag_name || "", a ? a.browser_download_url : "");
+    const sums = (r.assets || []).find((x) => x.name === "SHA256SUMS");
+    console.log(r.tag_name || "", a ? a.browser_download_url : "", sums ? sums.browser_download_url : "");
   ' <<<"$json") || true
 }
 
@@ -570,6 +588,19 @@ dashboard_is_current() {
   resolve_release
   RELEASE_CHECKED=1  # fetch_app reuses this answer instead of asking GitHub again
   [[ -n $RELEASE_TAG && $RELEASE_TAG == "$(cat "$APP_DIR/VERSION" 2>/dev/null)" ]]
+}
+
+# verify_asset FILE NAME — check a downloaded release file against the release's SHA256SUMS, so a
+# damaged or swapped download is never installed. Every dashboard release has them.
+verify_asset() {
+  local file=$1 name=$2 want got
+  [[ -n $SUMS_URL ]] || die "release $RELEASE_TAG has no SHA256SUMS, so $name can't be checked; nothing was changed"
+  curl -fsSL "$SUMS_URL" -o "$file.sums" || die "couldn't download SHA256SUMS for $RELEASE_TAG; nothing was changed"
+  want=$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$file.sums")
+  got=$(sha256sum "$file" | cut -d' ' -f1)
+  [[ -n $want ]] || die "SHA256SUMS of $RELEASE_TAG doesn't list $name; nothing was changed"
+  [[ $got == "$want" ]] || die "$name doesn't match its checksum in SHA256SUMS (download damaged or tampered with); nothing was changed"
+  msg_ok "Checked $name against SHA256SUMS"
 }
 
 # Fetches/builds the app into $STAGE (server.js + .next/static + node_modules); sets INSTALLED_VERSION
@@ -596,6 +627,7 @@ fetch_app() {
       if [[ -n $ASSET_URL ]]; then
         msg_info "Downloading release $RELEASE_TAG"
         curl -fsSL "$ASSET_URL" -o "$work/app.tar.gz"
+        verify_asset "$work/app.tar.gz" "${ASSET_URL##*/}"
         tar -xzf "$work/app.tar.gz" -C "$work"
         cp -a "$work"/llama-paddock-dashboard/. "$STAGE"/
         INSTALLED_VERSION="$RELEASE_TAG"
@@ -622,6 +654,7 @@ fetch_app() {
   cp -a "$build/.next/standalone/." "$STAGE"/
   mkdir -p "$STAGE/.next"
   cp -a "$build/.next/static" "$STAGE/.next/static"
+  if [[ -d $build/bin ]]; then cp -a "$build/bin" "$STAGE/bin"; fi
   msg_ok "Build complete"
 }
 
@@ -641,6 +674,14 @@ audit_retention_days: 365   # audit log of who changed what
 # The library browser reads ollama.com and fit estimates read the Ollama
 # registry; false keeps the dashboard from contacting them.
 # model_library: true
+
+# Agents older than the latest release are flagged and can be updated from the
+# dashboard; off stops it asking GitHub for the agent releases.
+# agent_updates: auto
+
+# Newer dashboard releases are shown under the version, and admins can install
+# them from the dashboard; false stops it asking GitHub.
+# update_check: true
 
 # Add hosts in the dashboard (Add host). Hosts listed here also work, but are
 # read-only in the UI. Tokens can live in llama-paddock.env as \${VAR}.
@@ -707,12 +748,17 @@ ReadOnlyPaths=${APP_DIR} ${CFG_DIR}
 StateDirectory=llama-paddock
 StateDirectoryMode=0700
 Environment=PADDOCK_DATA_DIR=${DATA_DIR}
+# updates from the dashboard: it asks llama-paddock-updater and reads its status here
+Environment=PADDOCK_INSTALL_METHOD=installer
+Environment=PADDOCK_UPDATER_DIR=${UPDATER_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
   write_updater
+  write_backup_cli
+  write_self_updater
   write_uninstaller
 }
 
@@ -723,9 +769,570 @@ write_updater() {
 # Update llama-paddock to the newest ${CHANNEL} release.
 # Pass "stable", "dev" (prereleases) or a tag like v1.2.0 to switch channel or pin one
 export PADDOCK_LOCAL=1 PADDOCK_YES=1 PADDOCK_REPO="${REPO}" PADDOCK_BRANCH="${BRANCH}" PADDOCK_VERSION="\${1:-${CHANNEL}}"
+${PADDOCK_GITHUB_API:+export PADDOCK_GITHUB_API="${PADDOCK_GITHUB_API}"}
+${PADDOCK_SELF_URL:+export PADDOCK_SELF_URL="${PADDOCK_SELF_URL}"}
 exec bash -c "\$(curl -fsSL ${SELF_URL})"
 EOF
   chmod 755 /usr/local/bin/update-llama-paddock
+}
+
+# paddock-backup: full backups of this install and restoring them, and the configuration
+# export and import, run as root with the service's paths. Releases before it have no bin/paddock-backup.mjs, so no command either.
+write_backup_cli() {
+  if [[ ! -f $APP_DIR/bin/paddock-backup.mjs ]]; then
+    rm -f /usr/local/bin/paddock-backup
+    return
+  fi
+  cat > /usr/local/bin/paddock-backup <<EOF
+#!/usr/bin/env bash
+# Back up and restore the llama-paddock dashboard (written by install/dashboard.sh).
+#   paddock-backup backup | list | verify NAME | restore NAME    (--help for more)
+#   paddock-backup export FILE | import FILE
+# restore and import stop the service while they write the files, then start it again.
+set -euo pipefail
+[[ \$EUID -eq 0 ]] || { echo "paddock-backup: run as root" >&2; exit 1; }
+export PADDOCK_DATA_DIR=${DATA_DIR} PADDOCK_CONFIG=${CFG_DIR}/config.yaml PADDOCK_ENV_FILE=${CFG_DIR}/llama-paddock.env
+stop=0
+case \${1-} in
+  restore) stop=1 ;;
+  import) [[ " \$* " == *" --dry-run "* ]] || stop=1 ;;
+esac
+if (( stop )) && systemctl is-active --quiet llama-paddock 2>/dev/null; then
+  systemctl stop llama-paddock
+  trap 'systemctl start llama-paddock' EXIT
+fi
+# run as root, an older paddock-backup follows links that the dashboard's user can put here
+links=\$(find "${DATA_DIR}" -maxdepth 1 \( -name backups -o -name 'paddock.db*' \) -type l 2>/dev/null || true)
+[[ -L "${DATA_DIR}/backups" ]] || links+=\$'\n'\$(find "${DATA_DIR}/backups" -mindepth 1 -type l 2>/dev/null || true)
+links=\$(sed '/^\$/d' <<<"\$links")
+if [[ -n \$links ]]; then
+  echo "paddock-backup: not running as root with these links in ${DATA_DIR}; remove them first:" >&2
+  echo "\$links" | sed 's/^/  /' >&2
+  exit 1
+fi
+$(command -v node) ${APP_DIR}/bin/paddock-backup.mjs "\$@"
+EOF
+  chmod 755 /usr/local/bin/paddock-backup
+}
+
+# ================================================================= safe updates (#48)
+# An update stops the dashboard, takes a full backup with paddock-backup, swaps in the new release
+# and keeps the old one next to it until the new one answers. If it doesn't, the old release and
+# the backup are put back. A marker file says an update is under way, so one that was interrupted
+# (a crash, a reboot) is rolled back the next time the installer, the updater or the machine starts.
+# These functions are also copied into llama-paddock-updater, which runs them without this script.
+UPDATER_DIR=/var/lib/llama-paddock-update
+UPDATE_MARKER=$UPDATER_DIR/in-progress
+UPDATE_REQUEST=$DATA_DIR/update-request.json
+# The pre-update backups this installer took, with their manifest's sha256. The dashboard's user
+# can write the backups directory, so a rollback trusts only what is listed here
+TRUSTED_BACKUPS=$UPDATER_DIR/pre-update-backups
+UPDATE_LOCK=/run/llama-paddock-update.lock
+# how long a request from the dashboard waits for an automatic update that holds the lock (seconds);
+# the update service's TimeoutStartSec leaves room for that wait and the update after it
+LOCK_WAIT=1800
+UPDATE_CMD=/usr/local/bin/update-llama-paddock
+# exit code of an update that failed and was rolled back
+ROLLED_BACK=3
+
+# marker_get KEY — a value from the marker (lines of key=value, written by begin_update)
+marker_get() { sed -n "s/^$1=//p" "$UPDATE_MARKER" 2>/dev/null | head -1; }
+
+# True when the marker belongs to no running update: its process is gone, or the machine rebooted
+marker_stale() {
+  [[ -f $UPDATE_MARKER ]] || return 1
+  local pid boot; pid=$(marker_get pid); boot=$(marker_get boot)
+  [[ $boot != "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]] && return 0
+  [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && return 1
+  return 0
+}
+
+# run_backup_tool TOOL ARGS… — paddock-backup with the service's paths. TOOL may come from the
+# other release: the version it records and checks is always the one installed in $APP_DIR
+run_backup_tool() {
+  local tool=$1 links; shift
+  if links=$(data_links) && [[ -n $links ]]; then
+    msg_warn "Not running paddock-backup as root: it could follow these links in $DATA_DIR. Remove them first:" >&2
+    sed 's/^/     /' <<<"$links" >&2
+    return 1
+  fi
+  PADDOCK_APP_DIR=$APP_DIR PADDOCK_DATA_DIR=$DATA_DIR PADDOCK_CONFIG=$CFG_DIR/config.yaml \
+    PADDOCK_ENV_FILE=$CFG_DIR/llama-paddock.env node "$tool" "$@"
+}
+
+# data_links — links where paddock-backup, run as root, reads and writes: the database files, the
+# backups directory and everything in it. The dashboard's user can create them, and older
+# releases have a paddock-backup that follows some of them
+data_links() {
+  find "$DATA_DIR" -maxdepth 1 \( -name backups -o -name 'paddock.db*' \) -type l 2>/dev/null || true
+  [[ -L $DATA_DIR/backups ]] || find "$DATA_DIR/backups" -mindepth 1 -type l 2>/dev/null || true
+}
+
+# record_backup NAME — list a pre-update backup this installer just took as one a rollback may use
+record_backup() {
+  local m=$DATA_DIR/backups/$1/manifest.json sum
+  [[ -n $1 && -f $m && ! -L $m ]] || return 1
+  sum=$(sha256sum "$m" | cut -d' ' -f1)
+  { tail -n 49 "$TRUSTED_BACKUPS" 2>/dev/null || true; echo "$1 $sum"; } | write_root_file "${TRUSTED_BACKUPS##*/}" 640
+}
+
+# trusted_backup NAME — NAME is a pre-update backup in record_backup's list, unchanged since: its
+# manifest has the sha256 recorded then, and paddock-backup checks every file against the manifest
+trusted_backup() {
+  local d=$DATA_DIR/backups/$1 want
+  [[ -n $1 && ! -L $DATA_DIR/backups && -d $d && ! -L $d && -f $d/manifest.json && ! -L $d/manifest.json ]] || return 1
+  want=$(awk -v n="$1" '$1 == n { s = $2 } END { print s }' "$TRUSTED_BACKUPS" 2>/dev/null)
+  [[ -n $want && $(sha256sum "$d/manifest.json" | cut -d' ' -f1) == "$want" ]]
+}
+
+# The first paddock-backup of the given app directories that exists
+find_backup_tool() {
+  local d
+  for d in "$@"; do [[ -f $d/bin/paddock-backup.mjs ]] && { echo "$d/bin/paddock-backup.mjs"; return 0; }; done
+  return 1
+}
+
+# rollback_update WHY [boot] — put back the release and data from before the update in the marker.
+# "boot" when run before the dashboard starts at boot: systemctl would cancel that start.
+rollback_update() {
+  local why=$1 boot=${2-} from phase backup tool
+  from=$(marker_get from); phase=$(marker_get phase); backup=$(marker_get backup)
+  msg_warn "Rolling back to ${from:-the previous release}: $why"
+  [[ -z $boot ]] && systemctl stop llama-paddock 2>/dev/null || true
+  # the dashboard is stopped (or not started yet, at boot): a pid left in its lock may belong to
+  # another process by now, and would make the restore refuse
+  rm -f "$DATA_DIR/paddock.lock"
+  if [[ $phase == swapped ]]; then
+    if [[ -d ${APP_DIR}.old ]]; then
+      rm -rf "${APP_DIR}.failed"
+      [[ -d $APP_DIR ]] && mv "$APP_DIR" "${APP_DIR}.failed"
+      mv "${APP_DIR}.old" "$APP_DIR"
+    fi
+    # the new release may have upgraded the data: the backup has it as the old release left it
+    if [[ -n $backup ]]; then
+      if ! trusted_backup "$backup"; then
+        msg_warn "Backup $backup isn't the one taken before the update, or it changed since: not restoring it"
+      elif tool=$(find_backup_tool "$APP_DIR" "${APP_DIR}.failed") \
+        && run_backup_tool "$tool" restore "$backup" >/dev/null; then
+        msg_ok "Restored backup $backup"
+      else
+        msg_warn "Couldn't restore backup $backup: restore it with paddock-backup restore $backup"
+      fi
+    fi
+    rm -rf "${APP_DIR}.failed"
+  fi
+  rm -f "$UPDATE_MARKER"
+  if [[ -z $boot ]]; then
+    systemctl start llama-paddock 2>/dev/null || true
+  fi
+  msg_ok "Rolled back to ${from:-the previous release}"
+}
+
+# recover_update [boot] — roll back an update that was interrupted
+recover_update() {
+  marker_stale || return 0
+  rollback_update "an earlier update to $(marker_get to) didn't finish" "${1-}"
+}
+
+# begin_update — with the service stopped: a full backup, then the marker. Fails (and starts the
+# old release again) when the backup can't be taken, before anything is changed
+begin_update() {
+  local tool from backup="" out err
+  from=$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)
+  install -d -m 750 -o root -g "$SVC_USER" "$UPDATER_DIR"
+  # the old release's paddock-backup, or the new one's for releases that shipped without it
+  if [[ -d $DATA_DIR ]] && tool=$(find_backup_tool "$APP_DIR" "$STAGE"); then
+    msg_info "Taking a full backup before updating"
+    err=$(mktemp)
+    if ! out=$(run_backup_tool "$tool" backup --reason pre-update --json 2>"$err"); then
+      cat "$err" >&2; rm -f "$err"
+      systemctl start llama-paddock 2>/dev/null || true
+      die "couldn't take a backup before updating, so nothing was changed"
+    fi
+    rm -f "$err"
+    backup=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).name)' <<<"$out")
+    record_backup "$backup" || msg_warn "couldn't record backup $backup: it can't be used to roll back"
+    msg_ok "Pre-update backup: $backup"
+  else
+    msg_warn "No paddock-backup to take a backup with: updating without one"
+  fi
+  printf 'phase=backed-up\nfrom=%s\nto=%s\nbackup=%s\npid=%s\nboot=%s\n' \
+    "$from" "$INSTALLED_VERSION" "$backup" "$$" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" >"$UPDATE_MARKER"
+  chmod 600 "$UPDATE_MARKER"
+}
+
+# From here on a rollback swaps the releases back and restores the backup
+mark_swapped() { [[ -f $UPDATE_MARKER ]] && sed -i 's/^phase=.*/phase=swapped/' "$UPDATE_MARKER" || true; }
+
+finish_update() {
+  rm -rf "${APP_DIR}.old"
+  rm -f "$UPDATE_MARKER"
+}
+
+# dashboard_healthy VERSION SECONDS — /api/healthz answers, from VERSION when it is a release tag
+dashboard_healthy() {
+  local want="" body
+  [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] && want=${1#v}
+  for _ in $(seq 1 "$2"); do
+    if body=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/healthz" 2>/dev/null); then
+      [[ -z $want || $body == *"\"version\":\"${want}\""* ]] && return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The local install's exit trap: clean up, and roll back an update this run started but didn't finish
+on_install_exit() {
+  local rc=$?
+  rm -rf "${WORK:-}"
+  [[ -n ${STAGE:-} && -d ${STAGE:-} ]] && rm -rf "$STAGE"
+  if ((rc != 0 && rc != ROLLED_BACK)) && [[ -f $UPDATE_MARKER && $(marker_get pid) == "$$" ]]; then
+    local backup from to
+    backup=$(marker_get backup); from=$(marker_get from); to=$(marker_get to)
+    rollback_update "the update stopped with an error"
+    history_terminal rolled_back "${UPDATE_ACTION:-update}" "$to" "$from" "the update stopped with an error" "$backup"
+    exit $ROLLED_BACK
+  fi
+}
+
+# ---------------------------------------------------------------- updates from the dashboard
+# The dashboard runs unprivileged: it writes $UPDATE_REQUEST, and llama-paddock-update.path starts
+# llama-paddock-updater as root. The request asks for one of: an update to a release tag, a
+# rollback to the version a pre-update backup was taken from, a channel switch, or turning
+# automatic updates on or off. The updater checks every field before using it and runs
+# update-llama-paddock for the rest. It reports in $UPDATER_DIR, which the service can read:
+# status.json (the last run), update.log (its output), history.jsonl, channel and auto-update.
+# llama-paddock-auto-update.timer runs it every 6 hours for automatic updates.
+
+# newer_version A B — A is a later version than B (semver, as resolve_release orders them)
+newer_version() {
+  node -e '
+    const ver = (t) => {
+      const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(t || "");
+      return m ? [+m[1], +m[2], +m[3], m[4] ? m[4].split(".") : null] : null;
+    };
+    const a = ver(process.argv[1]), b = ver(process.argv[2]);
+    if (!a || !b) process.exit(b ? 1 : 0);
+    const cmp = () => {
+      for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+      if (!a[3] || !b[3]) return (a[3] ? -1 : 0) - (b[3] ? -1 : 0);
+      for (let i = 0; i < Math.max(a[3].length, b[3].length); i++) {
+        const x = a[3][i], y = b[3][i];
+        if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+        if (x === y) continue;
+        return /^\d+$/.test(x) && /^\d+$/.test(y) ? x - y : x < y ? -1 : 1;
+      }
+      return 0;
+    };
+    process.exit(cmp() > 0 ? 0 : 1);
+  ' "$1" "$2"
+}
+
+# write_root_file NAME MODE — stdin to $UPDATER_DIR/NAME, readable by the service's group
+write_root_file() {
+  local tmp; tmp=$(mktemp "$UPDATER_DIR/.$1.XXXXXX")
+  cat >"$tmp"
+  chmod "$2" "$tmp"; chgrp "$SVC_USER" "$tmp"
+  mv -f "$tmp" "$UPDATER_DIR/$1"
+}
+
+# write_status STATE ACTION VERSION FROM [MESSAGE] [BACKUP] [BY] — the last run, for the dashboard;
+# a finished run is also added to the history
+write_status() {
+  local json
+  json=$(S_STATE=$1 S_ACTION=$2 S_VERSION=${3#v} S_FROM=${4#v} S_MESSAGE=${5-} S_BACKUP=${6-} S_BY=${7-} \
+    S_STARTED=${UPDATE_STARTED-} node -e '
+    const e = process.env, now = Date.now() / 1000;
+    console.log(JSON.stringify({
+      state: e.S_STATE, action: e.S_ACTION, version: e.S_VERSION || null, from: e.S_FROM || null,
+      started: Number(e.S_STARTED) || now, finished: e.S_STATE === "running" ? null : now,
+      message: e.S_MESSAGE || null, backup: e.S_BACKUP || null, by: e.S_BY || null,
+    }));
+  ')
+  write_root_file status.json 640 <<<"$json"
+  [[ $1 == running ]] && return 0
+  # newest last; the dashboard shows the newest 50, a few hundred are kept
+  { tail -n 199 "$UPDATER_DIR/history.jsonl" 2>/dev/null || true; echo "$json"; } | write_root_file history.jsonl 640
+}
+
+# The run's backup and result, from the installer's output
+log_backup() { sed -n 's/.*Pre-update backup: //p' "$1" | tail -1; }
+log_rollback_reason() { grep -E 'Rolling back' "$1" | sed 's/.*Rolling back to [^:]*: //' | tail -1; }
+
+# parse_request — "action version backup channel by enabled" from $UPDATE_REQUEST, each field
+# checked ("-" when missing or invalid). The dashboard wrote the file: never follow a link
+parse_request() {
+  node -e '
+    const fs = require("fs");
+    let r = {};
+    try {
+      const st = fs.lstatSync(process.argv[1]);
+      if (st.isFile() && st.size <= 4096) r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")) || {};
+    } catch {}
+    const ok = (re, v) => (typeof v === "string" && re.test(v) ? v : "-");
+    const actions = ["update", "rollback", "channel", "auto"];
+    // requests from 0.10.0 name only a version
+    const action = actions.includes(r.action) ? r.action : r.action === undefined && r.version ? "update" : "-";
+    console.log([
+      action,
+      ok(/^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/, r.version),
+      ok(/^\d{8}T\d{6}Z-v[0-9A-Za-z.-]+-pre-update(-\d+)?$/, r.backup),
+      ok(/^(latest|dev)$/, r.channel),
+      ok(/^[A-Za-z0-9_.@-]{1,64}$/, r.requested_by),
+      r.enabled === true ? "on" : r.enabled === false ? "off" : "-",
+    ].join(" "));
+  ' "$UPDATE_REQUEST"
+}
+
+# backup_version NAME — the version a pre-update backup in the data directory was taken from
+backup_version() {
+  local dir=$DATA_DIR/backups/$1
+  [[ -d $dir && ! -L $dir && ! -L $DATA_DIR/backups && -f $dir/manifest.json && ! -L $dir/manifest.json ]] || return 1
+  node -e '
+    const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    if (m.reason !== "pre-update" || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(m.app_version || "")) process.exit(1);
+    console.log(m.app_version);
+  ' "$dir/manifest.json"
+}
+
+# run_install BY ACTION VERSION FROM LOG ENV… ARG — update-llama-paddock with ENV, then the result
+run_install() {
+  local by=$1 action=$2 want=$3 from=$4 log=$5 rc=0 now backup
+  shift 5
+  env PADDOCK_UPDATER_RUN=1 "$@" >>"$log" 2>&1 || rc=$?
+  # the installer died without rolling back (killed, say)
+  if [[ -f $UPDATE_MARKER ]] && marker_stale; then
+    rollback_update "the update stopped (exit code $rc)" >>"$log" 2>&1 || true
+    rc=$ROLLED_BACK
+  fi
+  now=$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)
+  backup=$(log_backup "$log")
+  if ((rc == ROLLED_BACK)); then
+    write_status rolled_back "$action" "$want" "$from" "$(log_rollback_reason "$log")" "$backup" "$by"
+  elif ((rc != 0)); then
+    write_status failed "$action" "$want" "$from" "update-llama-paddock stopped with exit code $rc; ${now#v} is installed" "$backup" "$by"
+  elif [[ $action == channel && $now == "$from" ]]; then
+    write_status done "$action" "$now" "$from" "$(grep -E 'stays on' "$log" | sed 's/^[^A-Za-z]*//' | tail -1)" "" "$by"
+  elif [[ -z $want || $now == "$want" ]]; then
+    write_status done "$action" "$now" "$from" "" "$backup" "$by"
+  else
+    write_status failed "$action" "$want" "$from" "${now#v} is installed, not ${want#v}" "$backup" "$by"
+  fi
+}
+
+updater_run() {
+  local log=$UPDATER_DIR/update.log action want backup channel by enabled from to
+  exec 9>"$UPDATE_LOCK"
+  if ! flock -n 9; then
+    # an automatic update is running. Wait for it rather than return: while the request is there,
+    # llama-paddock-update.path starts this again at once, and after a few tries systemd stops
+    # starting it, so no update from the dashboard would run until someone restarted the path unit
+    [[ -e $UPDATE_REQUEST || -L $UPDATE_REQUEST ]] || return 0
+    read -r action want backup channel by enabled < <(parse_request)
+    # turning automatic updates on or off is a setting: it needn't wait (and the running update reads it at its start)
+    if [[ $action == auto ]]; then
+      rm -f "$UPDATE_REQUEST"
+      [[ $enabled == - ]] || write_root_file auto-update 644 <<<"$enabled"
+      return 0
+    fi
+    # the dashboard shows that the request is waiting, not lost
+    date +%s | write_root_file waiting 644
+    if ! flock -w "$LOCK_WAIT" 9; then
+      rm -f "$UPDATE_REQUEST" "$UPDATER_DIR/waiting"
+      [[ $action == - ]] && action=update
+      [[ $want == - ]] && want=""; [[ $by == - ]] && by=""
+      write_status failed "$action" "$want" "$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)" \
+        "another update was still running after $((LOCK_WAIT / 60)) minutes; ask again once it has finished" "" "$by"
+      return 0
+    fi
+  fi
+  # this run answers the request, even if it stops with an error: one left behind would start it again and again
+  trap 'rm -f "$UPDATE_REQUEST" "$UPDATER_DIR/waiting"' EXIT
+  rm -f "$UPDATER_DIR/waiting"
+  recover_update
+  [[ -e $UPDATE_REQUEST || -L $UPDATE_REQUEST ]] || return 0
+  read -r action want backup channel by enabled < <(parse_request)
+  rm -f "$UPDATE_REQUEST"
+  # answered: a request written after this point is the next run's
+  trap - EXIT
+  [[ $want == - ]] && want=""; [[ $backup == - ]] && backup=""; [[ $channel == - ]] && channel=""
+  [[ $by == - ]] && by=""; [[ $enabled == - ]] && enabled=""
+  from=$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)
+  UPDATE_STARTED=$(date +%s)
+
+  case $action in
+    auto)
+      # a setting, not a run: no status or history
+      [[ -n $enabled ]] && write_root_file auto-update 644 <<<"$enabled"
+      return 0 ;;
+    update)
+      if [[ -z $want ]]; then write_status failed update "" "$from" "the request didn't name a release" "" "$by"; return 0; fi
+      if [[ $CHANNEL == latest && $want == *-* ]]; then
+        write_status failed update "$want" "$from" "$want is a prerelease and this install follows stable releases" "" "$by"; return 0
+      fi
+      if ! newer_version "$want" "$from"; then write_status failed update "$want" "$from" "$want isn't newer than $from" "" "$by"; return 0; fi
+      ;;
+    rollback)
+      if [[ -z $backup ]] || ! to=$(backup_version "$backup"); then
+        write_status failed rollback "$want" "$from" "there is no pre-update backup ${backup:-by that name} to roll back with" "" "$by"; return 0
+      fi
+      if ! trusted_backup "$backup"; then
+        write_status failed rollback "$want" "$from" "backup $backup isn't one the updater took before an update, or it changed since" "" "$by"; return 0
+      fi
+      if [[ ${want#v} != "$to" ]] || ! newer_version "$from" "$want"; then
+        write_status failed rollback "$want" "$from" "backup $backup is from $to; it can only roll back an install newer than that" "" "$by"; return 0
+      fi
+      ;;
+    channel)
+      if [[ -z $channel ]]; then write_status failed channel "" "$from" "the request didn't name a channel" "" "$by"; return 0; fi
+      ;;
+    *)
+      write_status failed update "" "$from" "the request didn't say what to do" "" "$by"; return 0 ;;
+  esac
+
+  : >"$log"; chmod 640 "$log"; chgrp "$SVC_USER" "$log"
+  write_status running "$action" "$want" "$from" "" "" "$by"
+  case $action in
+    update) run_install "$by" update "$want" "$from" "$log" PADDOCK_CHANNEL="$CHANNEL" PADDOCK_NO_DOWNGRADE=1 "$UPDATE_CMD" "$want" ;;
+    rollback) run_install "$by" rollback "$want" "$from" "$log" PADDOCK_CHANNEL="$CHANNEL" PADDOCK_RESTORE_BACKUP="$backup" "$UPDATE_CMD" "$want" ;;
+    # the newest release on the new channel; never an older one (stable from a prerelease waits)
+    channel) run_install "$by" channel "" "$from" "$log" PADDOCK_CHANNEL="$channel" PADDOCK_NO_DOWNGRADE=1 "$UPDATE_CMD" "$( [[ $channel == dev ]] && echo dev || echo stable)" ;;
+  esac
+}
+
+# llama-paddock-auto-update.timer: install a newer stable release when automatic updates are on.
+# Nothing is recorded when there is nothing new
+updater_auto() {
+  local log out from now rc=0
+  exec 9>"$UPDATE_LOCK"
+  flock -n 9 || return 0
+  recover_update
+  [[ $(cat "$UPDATER_DIR/auto-update" 2>/dev/null) == on && $CHANNEL == latest ]] || return 0
+  from=$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)
+  out=$(mktemp)
+  UPDATE_STARTED=$(date +%s)
+  env PADDOCK_UPDATER_RUN=1 PADDOCK_CHANNEL=latest PADDOCK_NO_DOWNGRADE=1 "$UPDATE_CMD" stable >"$out" 2>&1 || rc=$?
+  if [[ -f $UPDATE_MARKER ]] && marker_stale; then
+    rollback_update "the update stopped (exit code $rc)" >>"$out" 2>&1 || true
+    rc=$ROLLED_BACK
+  fi
+  now=$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)
+  if ((rc == 0)) && [[ $now == "$from" ]]; then
+    rm -f "$out"
+    return 0
+  fi
+  log=$UPDATER_DIR/update.log
+  write_root_file update.log 640 <"$out"
+  rm -f "$out"
+  if ((rc == ROLLED_BACK)); then
+    write_status rolled_back automatic "" "$from" "$(log_rollback_reason "$log")" "$(log_backup "$log")" automatic
+  elif ((rc != 0)); then
+    write_status failed automatic "" "$from" "update-llama-paddock stopped with exit code $rc; ${now#v} is installed" "$(log_backup "$log")" automatic
+  else
+    write_status done automatic "$now" "$from" "" "$(log_backup "$log")" automatic
+  fi
+}
+
+# history_terminal STATE ACTION VERSION FROM [MESSAGE] [BACKUP] — record an update run from a
+# terminal; the updater records its own runs
+history_terminal() {
+  [[ -z ${PADDOCK_UPDATER_RUN-} && -d $UPDATER_DIR ]] || return 0
+  UPDATE_STARTED=${UPDATE_STARTED-} write_status "$@" terminal >/dev/null 2>&1 || true
+}
+
+write_self_updater() {
+  install -d -m 750 -o root -g "$SVC_USER" "$UPDATER_DIR"
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# Updates the llama-paddock dashboard asks for, run as root by llama-paddock-update.service,'
+    echo '# automatic updates (llama-paddock-auto-update.timer), and rolling back an interrupted update'
+    echo '# at boot (written by install/dashboard.sh).'
+    echo '#   llama-paddock-updater run | auto | recover'
+    echo 'set -euo pipefail'
+    declare -p APP_DIR CFG_DIR DATA_DIR SVC_USER CHANNEL UPDATER_DIR UPDATE_MARKER UPDATE_REQUEST TRUSTED_BACKUPS UPDATE_LOCK LOCK_WAIT UPDATE_CMD ROLLED_BACK
+    declare -f init_colors msg_info msg_ok msg_warn die marker_get marker_stale data_links trusted_backup run_backup_tool find_backup_tool \
+      rollback_update recover_update newer_version write_root_file write_status log_backup log_rollback_reason \
+      parse_request backup_version run_install updater_run updater_auto
+    echo 'init_colors'
+    echo 'case ${1-} in'
+    echo '  run) updater_run ;;'
+    echo '  auto) updater_auto ;;'
+    echo '  recover) recover_update boot ;;'
+    echo '  *) echo "usage: llama-paddock-updater run | auto | recover" >&2; exit 2 ;;'
+    echo 'esac'
+  } >/usr/local/sbin/llama-paddock-updater
+  chmod 700 /usr/local/sbin/llama-paddock-updater
+  # the channel update-llama-paddock follows, for the dashboard to show
+  write_root_file channel 644 <<<"$CHANNEL"
+
+  cat >/etc/systemd/system/llama-paddock-update.path <<EOF
+[Unit]
+Description=llama-paddock: watch for an update the dashboard asks for
+
+[Path]
+PathExists=${UPDATE_REQUEST}
+
+[Install]
+WantedBy=paths.target
+EOF
+  cat >/etc/systemd/system/llama-paddock-update.service <<EOF
+[Unit]
+Description=llama-paddock: update the dashboard
+After=network-online.target llama-paddock-recover.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/llama-paddock-updater run
+# up to 30 minutes waiting for an automatic update, then the update itself
+TimeoutStartSec=65min
+EOF
+  cat >/etc/systemd/system/llama-paddock-auto-update.service <<EOF
+[Unit]
+Description=llama-paddock: install a newer stable release, when automatic updates are on
+After=network-online.target llama-paddock-recover.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/llama-paddock-updater auto
+TimeoutStartSec=30min
+EOF
+  cat >/etc/systemd/system/llama-paddock-auto-update.timer <<EOF
+[Unit]
+Description=llama-paddock: look for a newer stable release every 6 hours
+
+[Timer]
+OnBootSec=30min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  cat >/etc/systemd/system/llama-paddock-recover.service <<EOF
+[Unit]
+Description=llama-paddock: roll back an interrupted dashboard update
+Before=llama-paddock.service
+ConditionPathExists=${UPDATE_MARKER}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/llama-paddock-updater recover
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload
+    systemctl enable llama-paddock-recover.service >/dev/null 2>&1 || true
+    # the timer runs whatever the setting: the updater does nothing while automatic updates are off
+    systemctl enable --now llama-paddock-auto-update.timer >/dev/null 2>&1 || true
+    systemctl enable --now llama-paddock-update.path >/dev/null 2>&1 \
+      || msg_warn "couldn't start llama-paddock-update.path: updates from the dashboard won't start"
+  fi
 }
 
 # Remove the dashboard from this machine. Config, saved hosts and login stay unless you
@@ -742,10 +1349,15 @@ local_uninstall() {
     purge=1
   fi
 
-  systemctl disable --now llama-paddock >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/llama-paddock.service /usr/local/bin/update-llama-paddock /usr/local/bin/uninstall-llama-paddock
+  systemctl disable --now llama-paddock llama-paddock-update.path llama-paddock-recover.service \
+    llama-paddock-auto-update.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/llama-paddock.service /usr/local/bin/update-llama-paddock /usr/local/bin/uninstall-llama-paddock /usr/local/bin/paddock-backup
+  rm -f /etc/systemd/system/llama-paddock-update.path /etc/systemd/system/llama-paddock-update.service \
+    /etc/systemd/system/llama-paddock-recover.service /usr/local/sbin/llama-paddock-updater \
+    /etc/systemd/system/llama-paddock-auto-update.timer /etc/systemd/system/llama-paddock-auto-update.service
+  rm -rf "$UPDATER_DIR"
   rm -f /etc/profile.d/00_llama-paddock.sh
-  rm -rf "$APP_DIR" "${APP_DIR}.old"
+  rm -rf "$APP_DIR" "${APP_DIR}.old" "${APP_DIR}.failed"
   systemctl daemon-reload 2>/dev/null || true
   if [[ -n $purge ]]; then
     rm -rf "$CFG_DIR" "$DATA_DIR"
@@ -827,7 +1439,7 @@ write_uninstaller() {
     echo '# Remove the llama-paddock dashboard from this machine (written by install/dashboard.sh)'
     echo '# PADDOCK_YES=1 skips the questions; PADDOCK_PURGE=1 also deletes config, saved hosts and login.'
     echo 'set -euo pipefail'
-    declare -p APP_DIR CFG_DIR DATA_DIR SVC_USER
+    declare -p APP_DIR CFG_DIR DATA_DIR SVC_USER UPDATER_DIR
     declare -f init_colors msg_info msg_ok msg_warn die confirm local_uninstall
     echo 'init_colors'
     echo 'local_uninstall'
@@ -838,36 +1450,82 @@ write_uninstaller() {
 local_install() {
   [[ $EUID -eq 0 ]] || die "run as root"
   WORK=""; STAGE=""
-  trap 'rm -rf "${WORK:-}"; [[ -n ${STAGE:-} && -d ${STAGE:-} ]] && rm -rf "$STAGE"; true' EXIT
-  local updating=""
-  [[ -f $APP_DIR/server.js ]] && updating=1
+  trap on_install_exit EXIT
+  local has_systemd=""
+  [[ -d /run/systemd/system ]] && has_systemd=1
+  [[ -n $has_systemd ]] && recover_update
+  local updating="" before=""
+  [[ -f $APP_DIR/server.js ]] && updating=1 && before=$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)
+  UPDATE_STARTED=$(date +%s)
+  UPDATE_ACTION=update
+  if [[ -n ${PADDOCK_RESTORE_BACKUP-} ]]; then
+    [[ $PADDOCK_RESTORE_BACKUP =~ ^[0-9]{8}T[0-9]{6}Z-v[0-9A-Za-z.-]+-pre-update(-[0-9]+)?$ ]] \
+      || die "PADDOCK_RESTORE_BACKUP must name a pre-update backup (paddock-backup list)"
+    [[ -n $updating && -n $has_systemd ]] || die "PADDOCK_RESTORE_BACKUP needs an existing install run by systemd"
+    trusted_backup "$PADDOCK_RESTORE_BACKUP" \
+      || die "backup $PADDOCK_RESTORE_BACKUP isn't one this installer took before an update, or it changed since. Check it, then restore it by hand: paddock-backup restore $PADDOCK_RESTORE_BACKUP"
+    UPDATE_ACTION=rollback
+  fi
 
   [[ -n $updating ]] && msg_info "Existing install found ($(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)) — updating, config is kept"
 
   ensure_deps
   if [[ -n $updating ]] && dashboard_is_current; then
     write_updater
+    write_backup_cli
+    # installs from before updates from the dashboard: the service needs the updater's settings
+    if [[ -n $has_systemd ]] && ! grep -q PADDOCK_UPDATER_DIR /etc/systemd/system/llama-paddock.service 2>/dev/null; then
+      write_service
+      systemctl daemon-reload
+      systemctl restart llama-paddock
+      msg_ok "Restarted llama-paddock to turn on updates from the dashboard"
+    else
+      [[ -n $has_systemd ]] && write_self_updater
+    fi
     msg_ok "Already on the latest version ($(cat "$APP_DIR/VERSION")), nothing to update"
     echo "   To reinstall it anyway:  PADDOCK_FORCE=1 update-llama-paddock"
     return
+  fi
+  # a channel switch to stable from a newer prerelease: switch, but keep the newer release
+  if [[ -n $updating && -n ${PADDOCK_NO_DOWNGRADE-} ]]; then
+    [[ -n ${RELEASE_CHECKED-} ]] || { resolve_release; RELEASE_CHECKED=1; }
+    if [[ -n $RELEASE_TAG ]] && ! newer_version "$RELEASE_TAG" "$before"; then
+      write_updater
+      write_backup_cli
+      [[ -n $has_systemd ]] && write_self_updater
+      msg_ok "$before stays on until a newer ${CHANNEL/latest/stable} release than $RELEASE_TAG is out"
+      return
+    fi
   fi
   id "$SVC_USER" &>/dev/null || useradd --system --home-dir "$APP_DIR" --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
 
   fetch_app
   echo "$INSTALLED_VERSION" > "$STAGE/VERSION"
 
-  local has_systemd=""
-  [[ -d /run/systemd/system ]] && has_systemd=1
   [[ -n $has_systemd ]] && systemctl stop llama-paddock 2>/dev/null || true
+  # with systemd, an update can be checked and rolled back: backup first, old release kept until the new one answers
+  local safe=""
+  [[ -n $updating && -n $has_systemd ]] && safe=1
+  [[ -n $safe ]] && begin_update
 
   # swap in the new build
   rm -rf "${APP_DIR}.old"
+  [[ -n $safe ]] && mark_swapped
   [[ -d $APP_DIR ]] && mv "$APP_DIR" "${APP_DIR}.old"
   mv "$STAGE" "$APP_DIR"
   chown -R root:"$SVC_USER" "$APP_DIR"
   chmod -R u=rwX,g=rX,o= "$APP_DIR"
-  rm -rf "${APP_DIR}.old"
+  [[ -n $safe ]] || rm -rf "${APP_DIR}.old"
   msg_ok "Installed $INSTALLED_VERSION to $APP_DIR"
+  # a rollback: the older release gets the data it had before the update
+  if [[ -n ${PADDOCK_RESTORE_BACKUP-} ]]; then
+    local rtool
+    rtool=$(find_backup_tool "$APP_DIR" "${APP_DIR}.old") || die "no paddock-backup to restore $PADDOCK_RESTORE_BACKUP with"
+    # again, now that the dashboard is stopped and can't change it
+    trusted_backup "$PADDOCK_RESTORE_BACKUP" || die "backup $PADDOCK_RESTORE_BACKUP changed since the update started; not restoring it"
+    run_backup_tool "$rtool" restore "$PADDOCK_RESTORE_BACKUP" >/dev/null || die "couldn't restore backup $PADDOCK_RESTORE_BACKUP"
+    msg_ok "Restored backup $PADDOCK_RESTORE_BACKUP"
+  fi
 
   write_config
   PORT=$(sed -n 's/^PORT=//p' "$CFG_DIR/llama-paddock.env" | tail -1); PORT=${PORT:-8080}
@@ -885,12 +1543,24 @@ local_install() {
     systemctl daemon-reload
     systemctl enable --now llama-paddock >/dev/null 2>&1
     systemctl restart llama-paddock
-    local ok=""
-    for _ in $(seq 1 20); do
-      curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null 2>&1 && { ok=1; break; }
-      sleep 1
-    done
-    [[ -n $ok ]] && msg_ok "Service llama-paddock is running" || msg_warn "Service not answering yet — check: journalctl -u llama-paddock"
+    if [[ -n $safe ]]; then
+      # migrations on a large database can take a while on first start
+      local backup; backup=$(marker_get backup)
+      if dashboard_healthy "$INSTALLED_VERSION" 120; then
+        finish_update
+        msg_ok "Service llama-paddock is running $INSTALLED_VERSION"
+        history_terminal done "$UPDATE_ACTION" "$INSTALLED_VERSION" "$before" "" "$backup"
+      else
+        journalctl -u llama-paddock -n 30 --no-pager 2>/dev/null >&2 || true
+        rollback_update "$INSTALLED_VERSION didn't answer on /api/healthz within 2 minutes"
+        history_terminal rolled_back "$UPDATE_ACTION" "$INSTALLED_VERSION" "$before" "it didn't answer on /api/healthz within 2 minutes" "$backup"
+        exit $ROLLED_BACK
+      fi
+    elif dashboard_healthy "" 20; then
+      msg_ok "Service llama-paddock is running"
+    else
+      msg_warn "Service not answering yet — check: journalctl -u llama-paddock"
+    fi
   else
     msg_warn "systemd not running here; start it manually:"
     echo "     set -a; . ${CFG_DIR}/llama-paddock.env; set +a; node ${APP_DIR}/server.js"

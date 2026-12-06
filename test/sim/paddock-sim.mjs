@@ -8,8 +8,8 @@
  *
  * Each simulated host gets two ports, because the dashboard addresses hosts by
  * URL: one serves Ollama's HTTP API (the parts the dashboard uses), the other the
- * agent API of agent/linux/paddock-agent.mjs (/health, /stats, /env, /logs,
- * /service/restart, /gpu-check, /gpu/reload-uvm, /runner-starts, with the same bearer-token rule). Like the agents, the agent
+ * agent API of the Linux agent (SplendidChip758/llama-paddock-agent; /health, /stats, /env, /logs,
+ * /service/restart, /gpu-check, /gpu/reload-uvm, /runner-starts, /update, with the same bearer-token rule). Like the agents, the agent
  * port serves HTTPS with a self-signed certificate (a new key per host and run)
  * and plain HTTP. A third port serves the control API, which switches failure
  * scenarios at runtime.
@@ -42,12 +42,16 @@
  *   POST /_sim/hosts/<id>/scenario      change behaviour, JSON body with any of:
  *        ollama:  "up" | "down" (port closed) | "hang" (never answers) | "error" (HTTP 500)
  *        agent:   "up" | "down" | "hang" | "error" | "bad-token" (401 for every token)
+ *                 | "malformed" (/stats answers without its system, nvidia and service parts)
+ *                 | "no-handshake" (accepts connections, then never starts TLS or answers)
  *        pull:    "normal" | "stall" (stops making progress) | "fail" (error line mid-stream)
  *                 | "drop" (connection cut mid-stream)
  *        create:  "normal" | "stall" | "fail"
  *        pull_seconds, ollama_key (string or null), agent_token,
  *        ollama_version, agent_version (null: /stats leaves the version out, like agents before 0.6.0;
  *                     below 0.8.0 there is no /gpu-check, /gpu/reload-uvm or /runner-starts either, as in those agents)
+ *        agent_protocol: the agent protocol /health and /stats report (default: the one the agent in
+ *                     test/agent-release speaks; null: left out, like agents before 0.10.0)
  *        agent_http:  false = HTTPS only (PADDOCK_AGENT_HTTP=off), true = both (default)
  *        agent_tls:   false = no HTTPS and no fingerprint, like agents before 0.7.0
  *        agent_key:   "new" = replace the agent's key, as the installer's PADDOCK_AGENT_NEW_KEY does
@@ -64,6 +68,22 @@
  *                     loaded and newly loaded models run on the CPU while nvidia-smi still sees the
  *                     GPUs. The value is what brings the GPU back: "restart" (restarting Ollama) or
  *                     "uvm" (only POST /gpu/reload-uvm). false: the GPU is back at once
+ *        agent_update: what POST /update does: "normal" (the agent restarts as the newest simulated
+ *                     release on the asked channel, or stays as it is when it already runs that),
+ *                     "fail" (the updater fails and the agent keeps its version), "none" (an agent
+ *                     without /update or self_update, like one from before 0.10.0). Default: "normal"
+ *                     when the agent in test/agent-release has /update, else "none"
+ *        agent_platform: "linux" (default) | "windows": the platform /health and /stats report, and
+ *                     whose simulated releases an update installs. The other routes stay Linux's
+ *
+ * Agent and dashboard releases, on the control port, like GitHub's API (agent_releases_url: http://<bind>:<B>/_sim/github):
+ *   GET  /_sim/github/repos/<owner>/<repo>/releases   the simulated releases; repo llama-paddock is the
+ *                                       dashboard's, a repo ending in -win-agent the Windows agent's,
+ *                                       any other the Linux agent's
+ *   POST /_sim/github/releases          {linux?: [tags], windows?: [tags], dashboard?: [tags]}: replace
+ *                                       them. Tags with a "-" are prereleases. Default: the version the
+ *                                       hosts' agents run, and no dashboard releases
+ *   GET  /_sim/github/requests          how many times the releases were read
  *
  * Models: loading with a num_ctx whose KV cache doesn't fit in the GPUs puts the rest in system RAM
  * (a partial GPU/CPU split), as does a host without GPUs or num_gpu 0 in the request's options or the
@@ -96,6 +116,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { agentSource } from "../agent.mjs";
 
 // ------------------------------------------------------------------ options
 const HELP = fs.readFileSync(fileURLToPath(import.meta.url), "utf8").match(/\/\*\*([\s\S]*?)\*\//)[1].replace(/^ \* ?/gm, "");
@@ -150,13 +171,18 @@ function fail(msg) {
 
 // The agent version the sim reports by default: the one in the repository's agent, so the
 // dashboard shows the same version as a freshly installed agent of this checkout.
+/** The protocol of the agent the tests run against (test/agent.mjs), so the simulated agent matches it by default. */
+function repoAgentProtocol() {
+  return Number(/const PROTOCOL = (\d+);/.exec(agentSource() ?? "")?.[1] ?? 1);
+}
+
+/** Whether the agent in test/agent-release can update itself, so the simulator's shapes match it by default. */
+function repoAgentUpdates() {
+  return /"POST \/update"/.test(agentSource() ?? "");
+}
+
 function repoAgentVersion() {
-  try {
-    const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../../agent/linux/paddock-agent.mjs"), "utf8");
-    return /const VERSION = "([^"]+)"/.exec(src)?.[1] ?? "0.0.0-sim";
-  } catch {
-    return "0.0.0-sim";
-  }
+  return /const VERSION = "([^"]+)"/.exec(agentSource() ?? "")?.[1] ?? "0.0.0-sim";
 }
 
 // ------------------------------------------------------------------ helpers
@@ -255,9 +281,11 @@ const OVERRIDE_PATH = "/etc/systemd/system/ollama.service.d/override.conf";
 
 const SCENARIO_VALUES = {
   ollama: ["up", "down", "hang", "error"],
-  agent: ["up", "down", "hang", "error", "bad-token"],
+  agent: ["up", "down", "hang", "error", "bad-token", "malformed", "no-handshake"],
   pull: ["normal", "stall", "fail", "drop"],
   create: ["normal", "stall", "fail"],
+  agent_update: ["normal", "fail", "none"],
+  agent_platform: ["linux", "windows"],
 };
 
 function makeHost(n, o) {
@@ -272,10 +300,14 @@ function makeHost(n, o) {
     ollamaKey: o.ollamaKeys[n - 1],
     ollamaVersion: "0.12.6",
     agentVersion: repoAgentVersion(),
+    agentProtocol: repoAgentProtocol(),
+    agentPlatform: "linux",
     pullSeconds: o.pullSeconds,
     /** milliseconds per streamed token, so hosts compare differently side by side */
     tokenMs: 20 + 10 * (n - 1),
-    scenario: { ollama: "up", agent: "up", pull: "normal", create: "normal" },
+    scenario: { ollama: "up", agent: "up", pull: "normal", create: "normal", agent_update: repoAgentUpdates() ? "normal" : "none" },
+    /** the updater's last run, as the agent's GET /update reports it */
+    update: { state: "idle" },
     gpus: Array.from({ length: o.gpus[n - 1] }, (_, i) => ({
       index: i, uuid: `GPU-${hash(`${id}/${i}`).slice(0, 8)}-${hash(`${id}/${i}`).slice(8, 12)}-sim0-${hash(`${id}/${i}`).slice(12, 24)}`,
     })),
@@ -301,6 +333,8 @@ function makeHost(n, o) {
     startedAt: Date.now(),
     pid: 1000 + n * 37,
     hung: new Set(),
+    /** agent connections held open without a handshake ("no-handshake") */
+    heldSockets: new Set(),
     servers: {},
     agentTls: true,
     agentHttp: true,
@@ -766,6 +800,8 @@ function agentServer(h) {
     socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
     socket.once("readable", () => {
+      // like a host that is half up: the connection opens, and nothing more happens
+      if (h.scenario.agent === "no-handshake") return void h.heldSockets.add(socket);
       const head = socket.read(1);
       if (!head) return socket.destroy();
       socket.unshift(head);
@@ -819,8 +855,10 @@ function agentStats(h) {
   return {
     ts: t,
     ...(h.agentVersion ? { version: h.agentVersion } : {}),
-    platform: "linux",
+    ...(h.agentProtocol != null ? { protocol: h.agentProtocol } : {}),
+    platform: h.agentPlatform,
     fingerprint: agentFingerprint(h),
+    ...(canSelfUpdate(h) ? { self_update: true } : {}),
     system: {
       hostname: h.hostname,
       uptime_s: Math.round(86400 * 3 + (Date.now() - h.startedAt) / 1000),
@@ -880,8 +918,16 @@ async function newOllamaProcess(h) {
 }
 
 const agentRoutes = {
-  "GET /health": (h) => ({ ok: true, version: h.agentVersion ?? undefined, platform: "linux", hostname: h.hostname, fingerprint: agentFingerprint(h) }),
-  "GET /stats": (h) => agentStats(h),
+  "GET /health": (h) => ({
+    ok: true, version: h.agentVersion ?? undefined, protocol: h.agentProtocol ?? undefined, platform: h.agentPlatform, hostname: h.hostname,
+    fingerprint: agentFingerprint(h), ...(canSelfUpdate(h) ? { self_update: true } : {}),
+  }),
+  "GET /update": (h) => ({ ...h.update }),
+  "POST /update": async (h, req) => startUpdate(h, await readBody(req)),
+  "GET /stats": (h) => {
+    const s = agentStats(h);
+    return h.scenario.agent === "malformed" ? { ts: s.ts, version: s.version, protocol: s.protocol, platform: s.platform } : s;
+  },
   "GET /env": (h) => ({
     managed: { ...h.env }, override_path: OVERRIDE_PATH, raw: renderOverride(h.env), allowed: AGENT_ENV_ALLOW,
     platform: "linux", effective: { ...BASE_UNIT_ENV, ...h.env }, external: { ...BASE_UNIT_ENV },
@@ -936,6 +982,67 @@ const agentRoutes = {
 
 const agentFingerprint = (h) => (h.agentTls ? h.tls.fingerprint : null);
 
+// ------------------------------------------------------------------ agent updates
+/** Simulated agent releases per platform, newest anywhere in the list, as GitHub lists them. */
+const agentReleases = { linux: null, windows: null };
+/** Simulated dashboard releases (repo llama-paddock): none by default, so no update is offered. */
+let dashboardReleases = [];
+let releaseReads = 0;
+const releasesOf = (platform) => agentReleases[platform] ?? [`v${repoAgentVersion()}`];
+const isPre = (tag) => tag.includes("-");
+
+function newestRelease(platform, channel) {
+  const tags = releasesOf(platform).filter((t) => channel === "dev" || !isPre(t)).map((t) => t.replace(/^v/, ""));
+  return tags.sort((a, b) => semverCmp(b, a))[0] ?? null;
+}
+
+/** Semver order, a prerelease before its release, as the installer and the dashboard compare. */
+function semverCmp(a, b) {
+  const p = (v) => {
+    const [core, pre] = v.split(/-(.*)/s);
+    return [...core.split(".").map(Number), pre ? pre.split(".") : null];
+  };
+  const x = p(a), y = p(b);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+  if (!x[3] || !y[3]) return (x[3] ? -1 : 0) - (y[3] ? -1 : 0);
+  for (let i = 0; i < Math.max(x[3].length, y[3].length); i++) {
+    const q = x[3][i], r = y[3][i];
+    if (q === undefined || r === undefined) return q === undefined ? -1 : 1;
+    if (q === r) continue;
+    return /^\d+$/.test(q) && /^\d+$/.test(r) ? q - r : q < r ? -1 : 1;
+  }
+  return 0;
+}
+
+const canSelfUpdate = (h) => h.scenario.agent_update !== "none" && !!h.agentVersion;
+
+/** The real agent runs the installer's updater, which reinstalls the agent and restarts it. */
+function startUpdate(h, body) {
+  const channel = body?.channel ?? "stable";
+  if (channel !== "stable" && channel !== "dev") throw new HttpErr(400, 'channel must be "stable" or "dev"');
+  if (h.update.state === "running") throw new HttpErr(409, "an update is already running");
+  h.update = { state: "running" };
+  setTimeout(async () => {
+    if (h.scenario.agent_update === "fail") {
+      h.update = { state: "failed", result: "exit-code", log: ["▸ Downloading the agent", "✖ paddock-agent-linux.mjs doesn't match the release's SHA256SUMS: the download is damaged or was changed. Nothing was installed"] };
+      return;
+    }
+    const target = newestRelease(h.agentPlatform, channel);
+    if (!target || target === h.agentVersion) {
+      h.update = { state: "idle" };
+      return;
+    }
+    // the restart: the port closes for a moment and the new version answers
+    const was = h.scenario.agent;
+    await setAgent(h, "down");
+    await sleep(800);
+    h.agentVersion = target;
+    h.update = { state: "idle" };
+    await setAgent(h, was === "down" ? "up" : was);
+  }, 1500);
+  return { ok: true, channel };
+}
+
 function agentAuthorized(h, req) {
   if (h.scenario.agent === "bad-token") return false;
   const a = req.headers.authorization ?? "";
@@ -956,6 +1063,7 @@ async function handleAgent(h, req, res) {
   const route = agentRoutes[key];
   const before080 = !h.agentVersion || /^0\.[0-7]\./.test(h.agentVersion);
   if (!route || (before080 && /^\/(gpu|runner-starts)/.test(url.pathname))) return sendJson(res, 404, { detail: "not found" });
+  if (url.pathname === "/update" && !canSelfUpdate(h)) return sendJson(res, 404, { detail: "not found" });
   if (url.pathname !== "/health" && !agentAuthorized(h, req)) return sendJson(res, 401, { detail: "invalid agent token" });
   try {
     sendJson(res, 200, await route(h, req, url));
@@ -992,6 +1100,8 @@ function stopListening(server) {
 function releaseHung(h) {
   for (const res of h.hung) res.destroy();
   h.hung.clear();
+  for (const s of h.heldSockets) s.destroy();
+  h.heldSockets.clear();
 }
 
 async function setOllama(h, state) {
@@ -1013,7 +1123,7 @@ async function setAgent(h, state) {
 async function applyScenario(h, patch) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new HttpErr(400, "body must be a JSON object");
   const known = [
-    ...Object.keys(SCENARIO_VALUES), "pull_seconds", "ollama_key", "agent_token", "ollama_version", "agent_version",
+    ...Object.keys(SCENARIO_VALUES), "pull_seconds", "ollama_key", "agent_token", "ollama_version", "agent_version", "agent_protocol",
     "agent_http", "agent_tls", "agent_key", "ps_size_vram", "gpu_temp", "vram_pct", "disk_pct", "models_disk_pct", "crash", "gpu_lost",
   ];
   for (const [k, v] of Object.entries(patch)) {
@@ -1031,6 +1141,12 @@ async function applyScenario(h, patch) {
   }
   if (patch.ollama_version !== undefined) h.ollamaVersion = String(patch.ollama_version);
   if (patch.agent_version !== undefined) h.agentVersion = patch.agent_version ? String(patch.agent_version) : null;
+  if (patch.agent_protocol !== undefined) {
+    if (patch.agent_protocol !== null && !(Number.isInteger(patch.agent_protocol) && patch.agent_protocol >= 0)) {
+      throw new HttpErr(400, "agent_protocol must be a whole number, or null");
+    }
+    h.agentProtocol = patch.agent_protocol;
+  }
   if (patch.agent_tls !== undefined) h.agentTls = !!patch.agent_tls;
   if (patch.ps_size_vram !== undefined) h.psSizeVram = !!patch.ps_size_vram;
   if (patch.agent_http !== undefined) {
@@ -1074,6 +1190,8 @@ async function applyScenario(h, patch) {
     h.gpuLost = patch.gpu_lost;
   }
   if (patch.pull) h.scenario.pull = patch.pull;
+  if (patch.agent_update) h.scenario.agent_update = patch.agent_update;
+  if (patch.agent_platform) h.agentPlatform = patch.agent_platform;
   if (patch.create) h.scenario.create = patch.create;
   if (patch.ollama) await setOllama(h, patch.ollama);
   if (patch.agent) await setAgent(h, patch.agent);
@@ -1097,6 +1215,7 @@ function hostView(h, full = false) {
     pull_seconds: h.pullSeconds,
     ollama_version: h.ollamaVersion,
     agent_version: h.agentVersion,
+    agent_protocol: h.agentProtocol,
     scenario: { ...h.scenario },
     ps_size_vram: h.psSizeVram,
     readings: { gpu_temp: h.gpuTemp, vram_pct: h.vramPct, disk_pct: h.diskPct, models_disk_pct: h.modelsDiskPct },
@@ -1122,6 +1241,7 @@ function configYaml() {
     "# Generated by test/sim/paddock-sim.mjs for its simulated hosts.",
     "poll_interval: 2",
     "metrics_open: true",
+    `agent_releases_url: http://${opts.bind === "0.0.0.0" ? "127.0.0.1" : opts.bind}:${opts.basePort}/_sim/github`,
     "instances:",
   ];
   for (const h of hosts.values()) {
@@ -1411,6 +1531,39 @@ function handleLibrarySite(req, res, url) {
 /** Paths the library site was asked for, so tests can see what the dashboard cached. */
 const libraryRequests = [];
 
+/** GitHub's releases API, for the dashboard's check for newer agents. */
+async function handleGithub(req, res, url) {
+  if (req.method === "GET" && url.pathname === "/_sim/github/requests") return sendJson(res, 200, { reads: releaseReads });
+  if (req.method === "POST" && url.pathname === "/_sim/github/releases") {
+    const body = await readBody(req);
+    if (body?.dashboard !== undefined) {
+      if (!Array.isArray(body.dashboard) || !body.dashboard.every((t) => /^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(t))) throw new HttpErr(400, "dashboard must be a list of tags like v1.2.3");
+      dashboardReleases = body.dashboard;
+    }
+    for (const p of ["linux", "windows"]) {
+      if (body?.[p] === undefined) continue;
+      if (!Array.isArray(body[p]) || !body[p].every((t) => /^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(t))) throw new HttpErr(400, `${p} must be a list of tags like v1.2.3`);
+      agentReleases[p] = body[p];
+    }
+    return sendJson(res, 200, { linux: releasesOf("linux"), windows: releasesOf("windows"), dashboard: dashboardReleases });
+  }
+  const m = /^\/_sim\/github\/repos\/[^/]+\/([^/]+)\/releases$/.exec(url.pathname);
+  if (req.method !== "GET" || !m) throw new HttpErr(404, "not found");
+  releaseReads++;
+  if (m[1] === "llama-paddock") {
+    return sendJson(res, 200, dashboardReleases.map((tag) => ({
+      tag_name: tag, draft: false, prerelease: isPre(tag), body: `## ${tag}\n\n### Features\n\n* notes for ${tag}`,
+      html_url: `https://github.com/SplendidChip758/llama-paddock/releases/tag/${tag}`, published_at: "2026-11-01T00:00:00Z",
+      assets: [{ name: "SHA256SUMS" }, { name: `llama-paddock-dashboard-${tag}.tar.gz` }],
+    })));
+  }
+  const platform = m[1].endsWith("-win-agent") ? "windows" : "linux";
+  sendJson(res, 200, releasesOf(platform).map((tag) => ({
+    tag_name: tag, draft: false, prerelease: isPre(tag),
+    assets: [{ name: "SHA256SUMS" }, { name: platform === "linux" ? "llama-paddock-agent-linux.tar.gz" : "llama-paddock-agent-setup.exe" }],
+  })));
+}
+
 /** Blobs by digest, filled as their manifests are served. */
 const registryBlobs = new Map();
 
@@ -1420,6 +1573,7 @@ async function handleControl(req, res) {
     if (req.method === "GET" && /^\/_sim\/registry/.test(url.pathname)) return handleRegistry(req, res, url);
     if (req.method === "GET" && /^\/_sim\/ollama\.com\//.test(url.pathname)) return handleLibrarySite(req, res, url);
     if (req.method === "GET" && url.pathname === "/_sim/library-requests") return sendJson(res, 200, { requests: libraryRequests });
+    if (url.pathname.startsWith("/_sim/github/")) return await handleGithub(req, res, url);
     const wh = /^\/_sim\/webhook\/([A-Za-z0-9_.-]+)(?:\/(fail))?$/.exec(url.pathname);
     if (wh) return await handleWebhook(req, res, wh[1], wh[2]);
     if (req.method === "GET" && (url.pathname === "/_sim" || url.pathname === "/_sim/hosts")) {
