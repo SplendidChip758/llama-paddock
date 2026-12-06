@@ -54,7 +54,7 @@ Breaking is reserved for upgrades that need the user to do something by hand:
 - the data directory can't be migrated automatically
 - the dashboard can no longer talk to the previous agents
 
-If the installer, the updater or an automatic migration handles the change, it isn't breaking: put upgrade notes in the body instead. 1.0.0 is cut deliberately at the end of milestone M5 (issue #34), never as a side effect of a commit.
+If the installer, the updater or an automatic migration handles the change, it isn't breaking: put upgrade notes in the body instead. 1.0.0 is cut deliberately at the end of milestone M7 (issue #34), never as a side effect of a commit.
 
 ## Never
 
