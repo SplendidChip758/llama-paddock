@@ -171,12 +171,14 @@ jobs:
           repo=SplendidChip758/llama-paddock-agent
           tag=$(gh release list -R $repo --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
           gh release download -R $repo "$tag" -D "$RUNNER_TEMP/agent-stable/$tag"
-          gh release download -R $repo "$(cat test/agent-release)" -D "$RUNNER_TEMP/agent-new" -p paddock-agent-linux.mjs
+          # test/agent.mjs takes either release format and checks it against SHA256SUMS
+          new=$(node test/agent.mjs | sed -n 's/^agent: //p')
           echo "STABLE=$RUNNER_TEMP/agent-stable/$tag" >> "$GITHUB_ENV"
+          echo "NEW_AGENT=$(realpath "$new")" >> "$GITHUB_ENV"
 
       - name: Install, update, refuse, roll back and recover
         timeout-minutes: 15
-        run: bash .github/scripts/agent-update-test.sh "$STABLE" "$RUNNER_TEMP/agent-new/paddock-agent-linux.mjs"
+        run: bash .github/scripts/agent-update-test.sh "$STABLE" "$NEW_AGENT"
 
   # The rulesets require a check named "agents". The agents themselves are checked in
   # SplendidChip758/llama-paddock-agent; the scenario tests run the dashboard against one.

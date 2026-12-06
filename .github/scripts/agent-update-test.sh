@@ -43,9 +43,18 @@ in_ct() { docker exec "$ct" "$@"; }
 # the stable release as it is, and its files in the repository at its tag
 mkdir -p "$releases/$stable/.repo/linux"
 cp "$stable_dir"/* "$releases/$stable/"
-cp "$stable_dir/paddock-agent-linux.mjs" "$releases/$stable/.repo/linux/paddock-agent.mjs"
-cp "$stable_dir/llama-paddock-agent.service" "$releases/$stable/.repo/linux/llama-paddock-agent.service"
-unit_file="$stable_dir/llama-paddock-agent.service"
+# releases since v0.10.0 ship a tarball; older ones the bare agent and unit
+if [[ -f $stable_dir/llama-paddock-agent-linux.tar.gz ]]; then
+  mkdir -p "$work/stable"
+  tar -C "$work/stable" -xzf "$stable_dir/llama-paddock-agent-linux.tar.gz"
+  stable_agent=$work/stable/llama-paddock-agent/paddock-agent.mjs
+  unit_file=$work/stable/llama-paddock-agent/llama-paddock-agent.service
+else
+  stable_agent=$stable_dir/paddock-agent-linux.mjs
+  unit_file=$stable_dir/llama-paddock-agent.service
+fi
+cp "$stable_agent" "$releases/$stable/.repo/linux/paddock-agent.mjs"
+cp "$unit_file" "$releases/$stable/.repo/linux/llama-paddock-agent.service"
 
 # release VERSION [AGENT_JS] — publish the newer agent as vVERSION, as its releases are made now:
 # a tarball and the files at the tag, all in SHA256SUMS. AGENT_JS replaces the agent
@@ -94,7 +103,7 @@ wait_version() {
   fail "the agent didn't answer as $1 (it answers as: $(version || echo nothing))"
 }
 call() { in_ct curl -fsSk --max-time 10 -H "Authorization: Bearer $token" -H 'Content-Type: application/json' "$@"; }
-field() { node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[process.argv[1]] ?? ''" "$1"; }
+field() { node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[process.argv[1]] ?? ''" "$1" 2>/dev/null; }
 # the token and the key the dashboard has: both still work after every update
 check_kept() {
   call "$agent/stats" >/dev/null || fail "$1: the token doesn't work any more"
