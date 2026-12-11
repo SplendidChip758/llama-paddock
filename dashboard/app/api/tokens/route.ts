@@ -23,10 +23,10 @@ export const POST = handle(async (req: NextRequest) => {
   const session = requireSession(req);
   const body = await readBody<{ name?: unknown; kind?: unknown; scopes?: unknown; expires_days?: unknown }>(req);
   const kind = String(body.kind ?? "api");
-  if (!["api", "display", "gateway"].includes(kind)) throw new HttpError(400, "kind must be api");
+  if (!["api", "display", "gateway"].includes(kind)) throw new HttpError(400, "kind must be api or gateway");
   const { token, credential } = createCredential({
     kind: kind as Credential["kind"], user: session.id, role: session.role,
-    name: body.name, scopes: body.scopes ?? ["api:read"], expiresDays: body.expires_days,
+    name: body.name, scopes: body.scopes ?? (kind === "gateway" ? ["gateway:invoke"] : ["api:read"]), expiresDays: body.expires_days,
   });
   const exp = credential.expires ? `, expires ${new Date(credential.expires * 1000).toISOString().slice(0, 10)}` : ", no expiry";
   audit(req, { action: "token.create", target: credential.name, detail: `${credential.kind} token ${credential.id}, ${credential.scopes.join(" ")}${exp}` });

@@ -18,16 +18,21 @@ interface Token {
   user?: string | null;
 }
 
-type Access = "read" | "write";
+type Access = "read" | "write" | "gateway";
 
-const ACCESS_SCOPES: Record<Access, string[]> = { read: ["api:read"], write: ["api:read", "api:write"] };
+const ACCESS_KIND: Record<Access, Token["kind"]> = { read: "api", write: "api", gateway: "gateway" };
+const ACCESS_SCOPES: Record<Access, string[]> = { read: ["api:read"], write: ["api:read", "api:write"], gateway: ["gateway:invoke"] };
 const ACCESS_HELP: Record<Access, string> = {
   read: "Reads the fleet, history, alerts and logs. Changes nothing.",
   write: "Everything an admin can do through the API, such as restarting Ollama or pulling models, except managing users and tokens.",
+  gateway: "For apps that call the OpenAI-compatible gateway at /v1: chat, completions, embeddings and the model list. It can't use the dashboard's API.",
 };
 
 const accessLabel = (t: Token) =>
-  t.kind !== "api" ? t.kind : t.scopes.includes("api:write") ? "read and write" : "read only";
+  t.kind === "gateway" ? "gateway (/v1)" : t.kind !== "api" ? t.kind : t.scopes.includes("api:write") ? "read and write" : "read only";
+
+/** Where apps send gateway requests: OpenAI client libraries call this their base URL. */
+const gatewayUrl = () => `${window.location.origin}/v1`;
 
 export function TokensView() {
   const { me, toast } = usePaddock();
@@ -37,7 +42,7 @@ export function TokensView() {
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   // shown once, right after it is created
-  const [fresh, setFresh] = useState<{ name: string; token: string } | null>(null);
+  const [fresh, setFresh] = useState<{ name: string; token: string; gateway: boolean } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -93,7 +98,8 @@ export function TokensView() {
         <div>
           <h1>API tokens</h1>
           <div className="sub">
-            For scripts, Home Assistant and cron jobs: send <code>Authorization: Bearer &lt;token&gt;</code>.
+            For scripts, Home Assistant and cron jobs, and gateway keys for apps that use <code>/v1</code>: send{" "}
+            <code>Authorization: Bearer &lt;token&gt;</code>.
             A token can never do more than your account.
           </div>
         </div>
@@ -107,6 +113,11 @@ export function TokensView() {
               Token <b>{fresh.name}</b>:{" "}
               <span className="mono" style={{ userSelect: "all", wordBreak: "break-all" }}>{fresh.token}</span>
               <div className="hint">Copy it now and keep it somewhere safe. It isn&apos;t shown again.</div>
+              {fresh.gateway && (
+                <div className="hint">
+                  In the app, set the OpenAI base URL to <span className="mono">{gatewayUrl()}</span> and use this token as the API key.
+                </div>
+              )}
             </span>
             <button className="btn sm" onClick={() => copy(fresh.token)}>Copy</button>
             <button className="ghost sm" onClick={() => setFresh(null)} aria-label="Hide the new token">✕</button>
@@ -171,9 +182,9 @@ export function TokensView() {
         <NewToken
           admin={admin}
           onClose={() => setAdding(false)}
-          onCreated={(name, token) => {
+          onCreated={(name, token, gateway) => {
             setAdding(false);
-            setFresh({ name, token });
+            setFresh({ name, token, gateway });
             load();
           }}
         />
@@ -182,7 +193,7 @@ export function TokensView() {
   );
 }
 
-function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () => void; onCreated: (name: string, token: string) => void }) {
+function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () => void; onCreated: (name: string, token: string, gateway: boolean) => void }) {
   const [name, setName] = useState("");
   const [access, setAccess] = useState<Access>("read");
   const [days, setDays] = useState("90");
@@ -196,9 +207,9 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
     try {
       const r = await api<{ name: string; token: string }>("/api/tokens", {
         method: "POST",
-        body: { name: name.trim(), kind: "api", scopes: ACCESS_SCOPES[access], expires_days: days ? Number(days) : null },
+        body: { name: name.trim(), kind: ACCESS_KIND[access], scopes: ACCESS_SCOPES[access], expires_days: days ? Number(days) : null },
       });
-      onCreated(r.name, r.token);
+      onCreated(r.name, r.token, access === "gateway");
     } catch (err) {
       setError((err as Error).message);
       setBusy(false);
@@ -215,7 +226,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
         {error && <div className="notice bad">{error}</div>}
         <label className="field">
           <span>Name</span>
-          <input type="text" autoFocus required maxLength={64} value={name} placeholder="home-assistant" onChange={(e) => setName(e.target.value)} />
+          <input type="text" autoFocus required maxLength={64} value={name} placeholder={access === "gateway" ? "open-webui" : "home-assistant"} onChange={(e) => setName(e.target.value)} />
           <div className="hint">What uses it, so you know what breaks if you revoke it.</div>
         </label>
         <label className="field">
@@ -223,6 +234,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
           <select value={access} onChange={(e) => setAccess(e.target.value as Access)}>
             <option value="read">Read only</option>
             {admin && <option value="write">Read and write</option>}
+            {admin && <option value="gateway">Gateway (/v1)</option>}
           </select>
           <div className="hint">{ACCESS_HELP[access]}</div>
         </label>
