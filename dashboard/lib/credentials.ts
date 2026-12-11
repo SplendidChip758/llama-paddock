@@ -43,8 +43,8 @@ export const ROLE_SCOPES: Record<Role, readonly Scope[]> = {
   viewer: ["api:read", "display:read"],
 };
 
-/** Kinds that can be created now. Display links and gateway keys arrive with their pages and routes. */
-export const CREATABLE_KINDS: readonly CredentialKind[] = ["api"];
+/** Kinds that can be created now. Display links arrive with the wall display (#11). */
+export const CREATABLE_KINDS: readonly CredentialKind[] = ["api", "gateway"];
 
 export const MAX_PER_USER = 50;
 const MAX_NAME = 64;

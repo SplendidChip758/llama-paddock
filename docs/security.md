@@ -40,6 +40,7 @@ The dashboard is designed for a trusted LAN or a reverse proxy, not the open int
 - **No credential management:** tokens can't create or revoke tokens, manage users, change passwords or export and import the configuration. Those need a signed-in browser.
 - **Expiry and revocation:** set an expiry when you create one, and revoke it under **API tokens** when a script is retired or a token may have leaked. Admins can see and revoke every user's tokens. Each token shows when it was last used (to the minute).
 - **Lockout:** five unknown or wrong tokens from one address lock that address out of token requests for five minutes. Unlike the login there is no limit for everyone together: a 256-bit token can't be guessed, and a forgotten script with a revoked token shouldn't lock every other script or person out. Token failures don't count towards the login lockout either.
+- **Gateway keys:** a [gateway key](gateway.md#getting-a-key) is a token of its own kind that calls the `/v1` gateway and nothing else, and API tokens and browser sessions can't call `/v1`. Only admins can create one, since running models changes what is loaded on a host. A leaked gateway key can run any model on any host, but can't change settings, pull or delete models.
 - **Transport:** like the session cookie, a token crosses the network in clear text unless the dashboard is behind TLS.
 
 ## Prometheus metrics
@@ -57,7 +58,7 @@ The per-address lockout keys on `X-Forwarded-For`. When clients connect directly
 
 ## Cross-site requests
 
-The session cookie is `SameSite=Lax`, which keeps other websites from using it. Browsers don't count the port as part of a site, though, so a page on another port of the dashboard's host, or on a sibling subdomain, is the *same site* and gets the cookie. To stop such a page from restarting Ollama or pulling a model on your behalf, the dashboard refuses any API request other than `GET` that a browser marks as coming from another origin: `Sec-Fetch-Site` other than `same-origin`, or an `Origin` that doesn't match the request's host. The answer is 403. Scripts and `curl` send neither header and aren't affected.
+The session cookie is `SameSite=Lax`, which keeps other websites from using it. The same checks below apply to the [gateway](gateway.md) at `/v1`, so with the login off a page elsewhere can't run models through a visitor's browser. Browsers don't count the port as part of a site, though, so a page on another port of the dashboard's host, or on a sibling subdomain, is the *same site* and gets the cookie. To stop such a page from restarting Ollama or pulling a model on your behalf, the dashboard refuses any API request other than `GET` that a browser marks as coming from another origin: `Sec-Fetch-Site` other than `same-origin`, or an `Origin` that doesn't match the request's host. The answer is 403. Scripts and `curl` send neither header and aren't affected.
 
 Request bodies must be `application/json` (415 otherwise), so a cross-origin request from a browser also needs a CORS preflight, which the dashboard doesn't answer.
 

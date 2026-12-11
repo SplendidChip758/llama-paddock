@@ -44,6 +44,7 @@ The agents live in their own repositories, [llama-paddock-agent](https://github.
 install/          dashboard.sh, dashboard-dev.sh, agent.sh (installers; agent.sh installs agent releases)
 dashboard/        Next.js app (App Router, TypeScript)
   app/api/        route handlers (see api.md)
+  app/v1/         the OpenAI-compatible gateway's routes; lib/gateway.ts picks the host and forwards (see gateway.md)
   lib/server.ts   poller, job runner, Ollama/agent clients
   lib/alerts.ts   alert rules, evaluated after every poll
   lib/db.ts       SQLite metric history, host events, alert transitions and job storage
