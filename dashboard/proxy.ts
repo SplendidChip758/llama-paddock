@@ -63,26 +63,40 @@ function decodedPath(pathname: string): string {
   }
 }
 
-const unauthorized = (detail: string, code: string) =>
-  NextResponse.json({ detail, code }, { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="llama-paddock"' } });
+/** The OpenAI-compatible gateway (lib/gateway.ts): keys only, and errors in OpenAI's shape for its clients. */
+const isGateway = (pathname: string) => pathname === "/v1" || pathname.startsWith("/v1/");
+
+const GATEWAY_ERROR_TYPES: Record<number, string> = { 401: "authentication_error", 403: "permission_error", 429: "rate_limit_error" };
+
+/** A refusal from here, as `{ detail, code }` on /api and as OpenAI's `{ error }` on /v1. */
+function refuse(req: NextRequest, status: number, detail: string, code: string, extra: Record<string, unknown> = {}, headers?: HeadersInit) {
+  const body = isGateway(decodedPath(req.nextUrl.pathname))
+    ? { error: { message: detail, type: GATEWAY_ERROR_TYPES[status] ?? "invalid_request_error", param: null, code } }
+    : { detail, code, ...extra };
+  return NextResponse.json(body, { status, headers });
+}
+
+const unauthorized = (req: NextRequest, detail: string, code: string) =>
+  refuse(req, 401, detail, code, {}, { "WWW-Authenticate": 'Bearer realm="llama-paddock"' });
 
 /** A request with `Authorization: Bearer`: the token alone decides, whatever cookie comes with it. */
 function tokenRequest(req: NextRequest, token: string) {
   const ip = clientIp(req);
   const wait = tokenLockedFor(ip);
   if (wait) {
-    return NextResponse.json({ detail: `too many failed token attempts, try again in ${Math.ceil(wait / 60)} min` }, { status: 429, headers: { "Retry-After": String(wait) } });
+    return refuse(req, 429, `too many failed token attempts, try again in ${Math.ceil(wait / 60)} min`, "locked", {}, { "Retry-After": String(wait) });
   }
   const check = verifyToken(token);
   if (!check.caller) {
     if (check.guess) noteTokenFailure(ip);
-    return unauthorized(check.detail, "bad_token");
+    return unauthorized(req, check.detail, "bad_token");
   }
   clearTokenFailures(ip);
   const need = requiredScope(req.method, decodedPath(req.nextUrl.pathname));
-  if (!need) return NextResponse.json({ detail: "this needs a signed-in session, not a token", code: "session_only" }, { status: 403 });
+  if (!need) return refuse(req, 403, "this needs a signed-in session, not a token", "session_only");
   if (!check.caller.scopes.includes(need)) {
-    return NextResponse.json({ detail: `this token doesn't have the ${need} scope`, code: "forbidden", scope: need }, { status: 403 });
+    const what = need === "gateway:invoke" ? "this isn't a gateway key: create one on the Tokens page" : `this token doesn't have the ${need} scope`;
+    return refuse(req, 403, what, "forbidden", { scope: need });
   }
   return NextResponse.next();
 }
@@ -120,8 +134,10 @@ export function proxy(req: NextRequest) {
   // Prometheus can't sign in: the route checks its own scrape token (app/metrics/route.ts)
   if (pathname === "/metrics") return NextResponse.next();
 
-  if (isApi && req.method !== "GET" && req.method !== "HEAD" && !sameOrigin(req)) {
-    return NextResponse.json({ detail: "cross-origin request refused" }, { status: 403 });
+  // the gateway too: with the login off, a page elsewhere could otherwise make a visitor's browser run models
+  if ((isApi || isGateway(decodedPath(pathname))) && req.method !== "GET" && req.method !== "HEAD" && !sameOrigin(req)) {
+    return isApi ? NextResponse.json({ detail: "cross-origin request refused" }, { status: 403 })
+      : refuse(req, 403, "cross-origin request refused", "cross_origin");
   }
 
   if (!authEnabled()) {
@@ -130,6 +146,9 @@ export function proxy(req: NextRequest) {
 
   const token = bearerToken(req);
   if (token !== undefined) return tokenRequest(req, token);
+
+  // the gateway takes keys only: a browser session is for the dashboard, not for apps
+  if (isGateway(decodedPath(pathname))) return unauthorized(req, "send a gateway key: Authorization: Bearer <key>", "missing_key");
 
   const session = readSession(req.cookies.get(SESSION_COOKIE)?.value);
 

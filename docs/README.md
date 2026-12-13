@@ -28,6 +28,7 @@ group named after it. Keep that format. -->
 - [Fit estimates](fit-estimates.md): whether a model fits a host's GPUs at a context, the largest context that does, and how sure the estimate is
 - [Context and reloads](context-and-reloads.md): contexts cut short by clients, and models that load again and again
 - [Alerts](alerts.md): alert rules, durations, flapping and what happens when data is missing
+- [Gateway](gateway.md): the OpenAI-compatible `/v1` API for apps, gateway keys, and how a host is chosen
 - [Operations](operations.md): updates, backups, moving the configuration, prereleases, uninstalling and troubleshooting
 
 ## Reference

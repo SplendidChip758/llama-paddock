@@ -178,7 +178,7 @@ test("last use is recorded", async () => {
 
 let viewer, viewerTok;
 
-test("a viewer makes read tokens only, and only api tokens can be made yet", async () => {
+test("a viewer makes read tokens only, and no display links can be made yet", async () => {
   const add = await c.post("/api/users", { username: "viewer1", role: "viewer" });
   viewer = await signIn("viewer1", add.data.password, "viewer-password-1");
 
@@ -186,7 +186,7 @@ test("a viewer makes read tokens only, and only api tokens can be made yet", asy
   assert.equal(w.status, 403, JSON.stringify(w.data));
   assert.equal((await viewer.post("/api/tokens", { name: "x", scopes: ["display:read"] })).status, 400, "an api token can't carry a display scope");
   assert.equal((await viewer.post("/api/tokens", { name: "x", kind: "display", scopes: ["display:read"] })).status, 400, "display links come with #11");
-  assert.equal((await c.post("/api/tokens", { name: "x", kind: "gateway", scopes: ["gateway:invoke"] })).status, 400, "gateway keys come with M7");
+  assert.equal((await viewer.post("/api/tokens", { name: "x", kind: "gateway", scopes: ["gateway:invoke"] })).status, 403, "viewers don't get the gateway");
   assert.equal((await viewer.post("/api/tokens", { name: "", scopes: ["api:read"] })).status, 400);
   assert.equal((await viewer.post("/api/tokens", { name: "x", scopes: ["api:read"], expires_days: 0 })).status, 400);
   assert.equal((await viewer.get("/api/tokens?all=1")).status, 403);

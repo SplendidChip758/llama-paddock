@@ -7,7 +7,8 @@
  * Node.js >= 22.
  *
  * Each simulated host gets two ports, because the dashboard addresses hosts by
- * URL: one serves Ollama's HTTP API (the parts the dashboard uses), the other the
+ * URL: one serves Ollama's HTTP API (the parts the dashboard uses, and the OpenAI-compatible /v1
+ * endpoints the gateway forwards to), the other the
  * agent API of the Linux agent (SplendidChip758/llama-paddock-agent; /health, /stats, /env, /logs,
  * /service/restart, /gpu-check, /gpu/reload-uvm, /runner-starts, /update, with the same bearer-token rule). Like the agents, the agent
  * port serves HTTPS with a self-signed certificate (a new key per host and run)
@@ -636,6 +637,84 @@ function chat(h, body, res) {
   return answer(h, body, res, messages.map((x) => String(x?.content ?? "")).join(" "), true);
 }
 
+// ------------------------------------------------------------------ OpenAI-compatible /v1
+// Ollama's own /v1 endpoints, which the dashboard's gateway (#22) forwards to: the same answer as
+// /api/chat, in OpenAI's shapes, streamed as server-sent events ending in "data: [DONE]".
+
+/** Ollama's /v1 errors, in OpenAI's shape. */
+const v1Error = (res, status, message) => sendJson(res, status, { error: { message, type: "api_error", param: null, code: null } });
+
+const v1Model = (m) => ({ id: m.name, object: "model", created: Math.floor(Date.parse(m.modified_at) / 1000), owned_by: "library" });
+
+/** Load the model as /api/chat would, so /api/ps and the dashboard see it. */
+async function v1Load(h, m) {
+  h.deadRunners.delete(m.name);
+  if (m.remote_host) return;
+  if (!h.loaded.has(m.name)) {
+    await sleep(300);
+    logLine(h, "llama runner started in 0.30 seconds");
+    logLine(h, `loaded ${m.name}`);
+  }
+  h.loaded.set(m.name, { until: Date.now() + keepAliveMs(undefined, h.env.OLLAMA_KEEP_ALIVE), ctx: Number(h.env.OLLAMA_CONTEXT_LENGTH) || 4096, cpuOnly: false });
+}
+
+/** The model a /v1 request names, or an OpenAI-style 404 sent for it. */
+function v1Need(h, res, name) {
+  const m = h.models.get(fullName(String(name ?? "")));
+  if (!m) v1Error(res, 404, `model "${name}" not found, try pulling it first`);
+  return m;
+}
+
+async function v1Answer(h, req, res, kind) {
+  const body = await readBody(req);
+  const m = v1Need(h, res, body.model);
+  if (!m) return;
+  await v1Load(h, m);
+  const id = `${kind === "chat" ? "chatcmpl" : "cmpl"}-${hash(String(Date.now() + Math.random())).slice(0, 12)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const words = ANSWER.split(/(?= )/);
+  const promptText = kind === "chat"
+    ? (Array.isArray(body.messages) ? body.messages : []).map((x) => String(x?.content ?? "")).join(" ")
+    : String(body.prompt ?? "");
+  const prompt_tokens = promptText.split(/\s+/).filter(Boolean).length + 8;
+  const usage = { prompt_tokens, completion_tokens: words.length, total_tokens: prompt_tokens + words.length };
+  const choice = (t, finish, delta) => kind === "chat"
+    ? { index: 0, [delta ? "delta" : "message"]: { role: "assistant", content: t }, finish_reason: finish }
+    : { index: 0, text: t, finish_reason: finish };
+  const head = { id, created, model: m.name, system_fingerprint: "fp_ollama" };
+  if (!body.stream) {
+    await sleep(words.length * h.tokenMs);
+    return sendJson(res, 200, { ...head, object: kind === "chat" ? "chat.completion" : "text_completion", choices: [choice(ANSWER, "stop", false)], usage });
+  }
+  let closed = false;
+  res.on("close", () => (closed = true));
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  const object = kind === "chat" ? "chat.completion.chunk" : "text_completion";
+  const send = (choices) => !closed && res.write(`data: ${JSON.stringify({ ...head, object, choices })}\n\n`);
+  for (const word of words) {
+    if (closed) return void h.answersStopped++;
+    send([choice(word, null, true)]);
+    await sleep(h.tokenMs);
+  }
+  send([choice("", "stop", true)]);
+  if (!closed) res.end("data: [DONE]\n\n");
+}
+
+async function v1Embeddings(h, req, res) {
+  const body = await readBody(req);
+  const m = v1Need(h, res, body.model);
+  if (!m) return;
+  await v1Load(h, m);
+  const inputs = Array.isArray(body.input) ? body.input.map(String) : [String(body.input ?? "")];
+  // a stable vector per input, so a test can tell the answers apart
+  const vector = (s) => [...hash(s).slice(0, 16)].map((c) => parseInt(c, 16) / 15);
+  sendJson(res, 200, {
+    object: "list", model: m.name,
+    data: inputs.map((s, index) => ({ object: "embedding", embedding: vector(s), index })),
+    usage: { prompt_tokens: inputs.length, total_tokens: inputs.length },
+  });
+}
+
 const ollamaRoutes = {
   "GET /": (h, req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -676,6 +755,10 @@ const ollamaRoutes = {
     h.models.set(dest, { ...m, name: dest, model: dest, modified_at: new Date().toISOString() });
     return null;
   },
+  "GET /v1/models": (h) => ({ object: "list", data: [...h.models.values()].map(v1Model) }),
+  "POST /v1/chat/completions": (h, req, res) => v1Answer(h, req, res, "chat"),
+  "POST /v1/completions": (h, req, res) => v1Answer(h, req, res, "completion"),
+  "POST /v1/embeddings": (h, req, res) => v1Embeddings(h, req, res),
 };
 
 function ollamaAuthorized(h, req) {
@@ -711,6 +794,11 @@ async function handleOllama(h, req, res) {
   }
   const blob = /^\/api\/blobs\/(sha256:[0-9a-f]{64})$/.exec(url.pathname);
   if (blob && (req.method === "HEAD" || req.method === "POST")) return blobRoute(h, req, res, blob[1]);
+  const v1One = /^\/v1\/models\/(.+)$/.exec(url.pathname);
+  if (v1One && req.method === "GET") {
+    const m = h.models.get(fullName(decodeURIComponent(v1One[1])));
+    return m ? sendJson(res, 200, v1Model(m)) : v1Error(res, 404, `model "${decodeURIComponent(v1One[1])}" not found`);
+  }
   const route = ollamaRoutes[key];
   if (!route) {
     res.writeHead(404, { "Content-Type": "text/plain" });

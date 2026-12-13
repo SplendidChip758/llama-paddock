@@ -60,10 +60,22 @@ sensor:
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `/api/tokens` | `{tokens}`: your own, each `{id, kind, name, scopes, created, expires, last_used, expired}`. Admins can add `?all=1` for every user's, with `user` |
-| POST | `/api/tokens` | `{name, scopes, expires_days}` → the token's fields plus `token` (201), the only time it is returned. `scopes` defaults to `["api:read"]`; `expires_days` is 1–3650, or `null`/omitted for never. 403 for a scope your role can't grant; 409 past 50 tokens |
+| POST | `/api/tokens` | `{name, kind, scopes, expires_days}` → the token's fields plus `token` (201), the only time it is returned. `kind` is `api` (the default) or `gateway`. `scopes` defaults to `["api:read"]`, or `["gateway:invoke"]` for a gateway key; `expires_days` is 1–3650, or `null`/omitted for never. 403 for a scope your role can't grant; 409 past 50 tokens |
 | DELETE | `/api/tokens/{id}` | Revokes your own token, or anyone's as an admin; 404 otherwise |
 
-`kind` is `api` for every token today. The wall display's links ([#11](https://github.com/SplendidChip758/llama-paddock/issues/11), scope `display:read`) and the gateway's client keys ([#26](https://github.com/SplendidChip758/llama-paddock/issues/26), scope `gateway:invoke`) will be credentials of other kinds with their own scopes, revoked and listed the same way. A display link will only open the display, and a gateway key only call `/v1`.
+`kind` is `api` or `gateway`. A gateway key has the one scope `gateway:invoke`: it calls the [gateway](gateway.md) at `/v1` and nothing else, and only admins can create one. API tokens can't call `/v1`. The wall display's links ([#11](https://github.com/SplendidChip758/llama-paddock/issues/11), scope `display:read`) will be another kind, revoked and listed the same way.
+
+## Gateway
+
+The OpenAI-compatible `/v1` endpoints are described on their own page: [Gateway](gateway.md). They take gateway keys only, not a session or an API token, and answer errors in OpenAI's shape (`{error: {message, type, param, code}}`) rather than `{detail}`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/models` | `{object: "list", data}`, each `{id, object: "model", created, owned_by}`: every model on a reachable host, once |
+| GET | `/v1/models/{model}` | One model; 404 with `code: "model_not_found"` if no reachable host has it |
+| POST | `/v1/chat/completions` | Forwarded to a host that has `model`; the answer's `X-Paddock-Host` header names the host |
+| POST | `/v1/completions` | The same |
+| POST | `/v1/embeddings` | The same |
 
 ## Users
 
