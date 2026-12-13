@@ -1,3 +1,9 @@
+## [0.11.0-dev.1](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0...v0.11.0-dev.1) (2026-12-13)
+
+### Features
+
+* **dashboard:** add an OpenAI-compatible gateway at /v1 ([#222](https://github.com/SplendidChip758/llama-paddock/issues/222)) ([c77c798](https://github.com/SplendidChip758/llama-paddock/commit/c77c798d612cd8290a7c8111ed8a7599e2e4f668)), closes [#22](https://github.com/SplendidChip758/llama-paddock/issues/22) [#26](https://github.com/SplendidChip758/llama-paddock/issues/26)
+
 ## [0.10.0](https://github.com/SplendidChip758/llama-paddock/compare/v0.9.0...v0.10.0) (2026-12-06)
 
 ### Features
