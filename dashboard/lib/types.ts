@@ -803,13 +803,14 @@ export const AUDIT_ACTIONS = {
   "dashboard.rollback": "Rolled the dashboard back",
   "dashboard.channel": "Switched release channel",
   "dashboard.auto_update": "Changed automatic updates",
+  "gateway.aliases": "Changed gateway aliases",
 } as const;
 export type AuditAction = keyof typeof AUDIT_ACTIONS;
 
 export const AUDIT_GROUPS: Record<string, string> = {
   auth: "Sign-in", user: "Users", token: "API tokens", host: "Hosts", ollama: "Ollama service", env: "Environment",
   model: "Models", job: "Jobs", alert: "Alerts", benchmark: "Benchmarks", settings: "Settings", security: "Security", config: "Configuration",
-  dashboard: "Dashboard",
+  dashboard: "Dashboard", gateway: "Gateway",
 };
 
 /**
@@ -1026,4 +1027,20 @@ export interface LibraryTag {
 export interface LibrarySearch {
   models: LibraryModel[];
   has_more: boolean;
+}
+
+// ============================================================================ gateway (#22, #23)
+/** A name apps can ask the gateway for instead of a model, such as `fast` → `qwen3:8b`. */
+export interface Alias {
+  name: string;
+  /** with its tag: `llama3` is stored as `llama3:latest` */
+  model: string;
+}
+
+/** A model installed somewhere in the fleet, as the gateway sees it: on reachable hosts only. */
+export interface FleetModel {
+  id: string;
+  /** the newest modified_at of its copies, in Unix seconds */
+  created: number;
+  hosts: { id: string; name: string; loaded: boolean }[];
 }

@@ -17,7 +17,7 @@ export const MIN_PASSPHRASE = 12;
 const MAGIC = "llama-paddock-config";
 
 /** What an import can be limited to, in the order the plan lists them. */
-export const SECTIONS = ["hosts", "users", "tokens", "rules", "channels", "clients", "dismissals", "config"];
+export const SECTIONS = ["hosts", "users", "tokens", "rules", "channels", "clients", "dismissals", "aliases", "config"];
 
 const FILES = {
   hosts: "hosts.json",
@@ -28,6 +28,7 @@ const FILES = {
   channels: "alert-channels.json",
   clients: "request-clients.json",
   dismissals: "security-dismissals.json",
+  aliases: "gateway-aliases.json",
 };
 
 // ============================================================================ files
@@ -108,6 +109,7 @@ export function collect({ dataDir, configPath }) {
     alert_channels: list(readJson(dataDir, FILES.channels)?.channels),
     client_names: record(readJson(dataDir, FILES.clients)?.names),
     security_dismissals: list(readJson(dataDir, FILES.dismissals)?.dismissals),
+    gateway_aliases: list(readJson(dataDir, FILES.aliases)?.aliases),
     config_yaml: readText(configPath),
   };
 }
@@ -357,6 +359,15 @@ export function planImport(config, { dataDir, configPath, sections = SECTIONS, c
       check: (d) => (!d || typeof d.instance !== "string" || typeof d.check !== "string" ? "needs a host and a check" : null),
     });
     if (dismissals) writes[FILES.dismissals] = { dismissals };
+  }
+  // ----- gateway aliases, by name
+  if (want.has("aliases")) {
+    const aliases = merge("aliases", list(readJson(dataDir, FILES.aliases)?.aliases), list(config.gateway_aliases), {
+      key: (a) => String(a.name).toLowerCase(),
+      label: (a) => `${a.name} → ${a.model}`,
+      check: (a) => (!a || typeof a.name !== "string" || typeof a.model !== "string" ? "needs a name and a model" : null),
+    });
+    if (aliases) writes[FILES.aliases] = { aliases };
   }
 
   // ----- config.yaml, whole

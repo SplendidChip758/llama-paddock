@@ -2,7 +2,7 @@
 
 The dashboard serves an OpenAI-compatible API at `/v1`. Apps that talk to OpenAI, such as Open WebUI, Continue, LangChain or the OpenAI client libraries, can use your whole fleet through one URL and one key. The dashboard sends each request to an Ollama host that has the model, and passes the answer back as it arrives.
 
-The gateway is new and still growing: model aliases, load balancing with failover, routing rules and per-key usage follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
+The gateway is new and still growing: load balancing with failover, routing rules and per-key usage follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
 
 ## Getting a key
 
@@ -37,14 +37,24 @@ reply = client.chat.completions.create(model="llama3.2:3b", messages=[{"role": "
 print(reply.choices[0].message.content)
 ```
 
-Model names are Ollama's: `llama3.2:3b`, or `llama3.2` for `llama3.2:latest`.
+Model names are Ollama's: `llama3.2:3b`, or `llama3.2` for `llama3.2:latest`, or an [alias](#aliases).
+
+## Aliases
+
+An alias is a name of your own for a model, such as `fast` for `qwen3:8b` or `gpt-4o-mini` for `llama3.2:3b`. Apps ask for the alias, and the gateway sends the request on with the model's real name. Change what an alias points to, and every app that uses it moves with it, without changing the apps' settings.
+
+Set aliases on the **Gateway** page (admins; viewers can read them). Names are up to 64 letters, digits, `.`, `_` or `-`, start with a letter or a digit, and are unique whatever the case. A name has no colon, so it can't be mistaken for a model with a tag. An alias points to a model, not to another alias, and it wins over a model of the same name without a tag (`fast` over `fast:latest`). Up to 200 aliases.
+
+`/v1/models` lists an alias next to the models while a reachable host has its model. The answer's `X-Paddock-Model` header names the model an alias stood for. Aliases are recorded in the audit log as `gateway.aliases`, and travel with the [configuration export](operations.md#configuration-export).
+
+The **Gateway** page also shows the base URL, and every model in the fleet with the hosts that have it and where it's loaded.
 
 ## Endpoints
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/v1/models` | Every model installed on a reachable host, each listed once |
-| GET | `/v1/models/{model}` | One model, if a reachable host has it |
+| GET | `/v1/models` | Every model installed on a reachable host, each listed once, and the aliases for them |
+| GET | `/v1/models/{model}` | One model or alias, if a reachable host has the model |
 | POST | `/v1/chat/completions` | Chat, streamed with `"stream": true` |
 | POST | `/v1/completions` | Text completion |
 | POST | `/v1/embeddings` | Embeddings |

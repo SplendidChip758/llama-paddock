@@ -77,6 +77,14 @@ The OpenAI-compatible `/v1` endpoints are described on their own page: [Gateway]
 | POST | `/v1/completions` | The same |
 | POST | `/v1/embeddings` | The same |
 
+The gateway's aliases and model list, for the **Gateway** page. Sessions and API tokens only; gateway keys get 403.
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/api/gateway/aliases` | `{aliases}`, each `{name, model}` |
+| PUT | `/api/gateway/aliases` | `{aliases}` replaces the list (admins). 400 with the reason for a bad name or model, a duplicate name (whatever the case) or more than 200. Logged as `gateway.aliases` |
+| GET | `/api/gateway/models` | `{models}`: each model on a reachable host, `{id, created, hosts}`, with `hosts` as `{id, name, loaded}` |
+
 ## Users
 
 Admins only. With `PADDOCK_AUTH=off` these return 400. `{name}` is matched without regard to case.
