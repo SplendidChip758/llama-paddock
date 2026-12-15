@@ -1,3 +1,13 @@
+## [0.11.0-dev.2](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.1...v0.11.0-dev.2) (2026-12-15)
+
+### Features
+
+* **dashboard:** add gateway model aliases and a Gateway page ([#223](https://github.com/SplendidChip758/llama-paddock/issues/223)) ([79bd362](https://github.com/SplendidChip758/llama-paddock/commit/79bd3622616cadadd4b4d8edcb1c600b35efbe63)), closes [#23](https://github.com/SplendidChip758/llama-paddock/issues/23)
+
+### Bug Fixes
+
+* **deps:** bump next from 16.4.6 to 16.5.1 in /dashboard in the dashboard-minor-patch group across 1 directory ([#221](https://github.com/SplendidChip758/llama-paddock/issues/221)) ([4bb4b2d](https://github.com/SplendidChip758/llama-paddock/commit/4bb4b2d2f327f8255529a65b88c31eadb3f4efa6))
+
 ## [0.11.0-dev.1](https://github.com/SplendidChip758/llama-paddock/compare/v0.10.0...v0.11.0-dev.1) (2026-12-13)
 
 ### Features
