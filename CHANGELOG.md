@@ -1,3 +1,9 @@
+## [0.11.0-dev.3](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.2...v0.11.0-dev.3) (2026-12-15)
+
+### Features
+
+* **dashboard:** balance gateway requests over hosts, with failover ([#224](https://github.com/SplendidChip758/llama-paddock/issues/224)) ([b386cb4](https://github.com/SplendidChip758/llama-paddock/commit/b386cb4e3bc61f7ee6bdb0d98ceb818fb7deecff)), closes [#24](https://github.com/SplendidChip758/llama-paddock/issues/24)
+
 ## [0.11.0-dev.2](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.1...v0.11.0-dev.2) (2026-12-15)
 
 ### Features
