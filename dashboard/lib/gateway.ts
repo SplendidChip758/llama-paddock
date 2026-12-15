@@ -1,7 +1,8 @@
 import "server-only";
 import { HttpError } from "./http-error";
 import { getState, ollama, ollamaHeaders, paddock } from "./server";
-import type { TagModel } from "./types";
+import { readJson, writeJson } from "./store";
+import type { Alias, FleetModel, TagModel } from "./types";
 
 // The OpenAI-compatible gateway (#22): /v1 on the dashboard, forwarded to Ollama's own /v1 endpoints
 // on a host that has the model. Requests and answers pass through unchanged, streams included, so
@@ -89,21 +90,83 @@ async function readTags(st: HostState, maxAgeMs: number): Promise<TagModel[]> {
   return t.models;
 }
 
-/** What /v1/models lists: every model installed on a reachable host, once, with the newest date seen. */
-export async function catalog(): Promise<{ id: string; created: number }[]> {
+/** Every model installed on a reachable host, with the newest date seen and the hosts that have it. */
+export async function fleetModels(): Promise<FleetModel[]> {
   const hosts = reachable();
   const lists = await Promise.all(hosts.map((st) => readTags(st, TAGS_FRESH_MS)));
-  const models = new Map<string, number>();
-  for (const list of lists) {
-    for (const m of list) {
+  const models = new Map<string, FleetModel>();
+  hosts.forEach((st, i) => {
+    for (const m of lists[i]) {
       const created = Math.floor(Date.parse(m.modified_at) / 1000) || 0;
-      models.set(m.name, Math.max(models.get(m.name) ?? 0, created));
+      let f = models.get(m.name);
+      if (!f) models.set(m.name, (f = { id: m.name, created, hosts: [] }));
+      f.created = Math.max(f.created, created);
+      f.hosts.push({ id: st.inst.id, name: st.inst.name, loaded: st.ps.some((p) => p.name === m.name) });
     }
-  }
-  return [...models].map(([id, created]) => ({ id, created })).sort((a, b) => a.id.localeCompare(b.id));
+  });
+  return [...models.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * What /v1/models lists: every model in the fleet once, then each alias whose model is in it. An alias
+ * whose model is on no reachable host is left out, as the model would be.
+ */
+export async function catalog(): Promise<{ id: string; created: number }[]> {
+  const models = (await fleetModels()).map(({ id, created }) => ({ id, created }));
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const named = aliases().flatMap((a) => {
+    const target = byId.get(a.model);
+    return target ? [{ id: a.name, created: target.created }] : [];
+  });
+  return [...models, ...named];
 }
 
 export const modelObject = (m: { id: string; created: number }) => ({ id: m.id, object: "model", created: m.created, owned_by: "llama-paddock" });
+
+// ============================================================================ aliases (#23)
+// Names apps can ask for instead of a model, such as `fast` for `qwen3:8b`, so the model behind them can
+// change without touching the apps. An alias name has no colon, so it is never a model name with a tag,
+// and an alias can't point at another alias. An alias wins over a model with the same untagged name.
+const ALIASES_FILE = "gateway-aliases.json";
+export const MAX_ALIASES = 200;
+const ALIAS_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:-]{0,199}$/;
+
+export function aliases(): Alias[] {
+  try {
+    const list = readJson<{ aliases?: unknown }>(ALIASES_FILE)?.aliases;
+    if (!Array.isArray(list)) return [];
+    return list.filter((a): a is Alias => !!a && typeof a.name === "string" && typeof a.model === "string" && ALIAS_NAME.test(a.name));
+  } catch (e) {
+    console.error(`[llama-paddock] can't read ${ALIASES_FILE}; the gateway runs without aliases:`, e);
+    return [];
+  }
+}
+
+/** Replace every alias. Each is `{name, model}`; the model is stored with its tag (`llama3` → `llama3:latest`). */
+export function saveAliases(input: unknown): Alias[] {
+  if (!Array.isArray(input)) throw new HttpError(400, "aliases: a list of {name, model}");
+  if (input.length > MAX_ALIASES) throw new HttpError(400, `at most ${MAX_ALIASES} aliases`);
+  const seen = new Set<string>();
+  const list = input.map((x, i): Alias => {
+    const a = (x ?? {}) as Record<string, unknown>;
+    const name = typeof a.name === "string" ? a.name.trim() : "";
+    const model = typeof a.model === "string" ? a.model.trim() : "";
+    if (!ALIAS_NAME.test(name)) {
+      throw new HttpError(400, `aliases[${i}].name: 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit (no colon, so it can't be a model's name)`);
+    }
+    if (!MODEL_NAME.test(model)) throw new HttpError(400, `aliases[${i}].model: a model name such as qwen3:8b`);
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new HttpError(400, `the alias "${name}" is listed twice`);
+    seen.add(key);
+    return { name, model: fullName(model) };
+  });
+  writeJson(ALIASES_FILE, { aliases: list });
+  return list;
+}
+
+/** The alias a request names, if any. Names compare without regard to case, as they're checked for duplicates. */
+const findAlias = (name: string) => aliases().find((a) => a.name.toLowerCase() === name.toLowerCase());
 
 // ============================================================================ choosing a host
 const inflight = (id: string) => gw().inflight.get(id) ?? 0;
@@ -127,10 +190,12 @@ async function pick(model: string, recheck: boolean): Promise<HostState | null> 
   return best[0]?.st ?? null;
 }
 
-export async function hostFor(model: string): Promise<HostState> {
+/** `asked` is the name the app sent, for the error: an alias's name rather than its model's. */
+export async function hostFor(model: string, asked = model): Promise<HostState> {
   const st = (await pick(model, false)) ?? (await pick(model, true));
   if (!st) {
-    throw new GatewayError(404, `The model '${model}' does not exist on any reachable host`, "model_not_found");
+    const what = asked === model ? `The model '${model}'` : `The model '${model}' (alias '${asked}')`;
+    throw new GatewayError(404, `${what} does not exist on any reachable host`, "model_not_found");
   }
   return st;
 }
@@ -162,14 +227,17 @@ async function readJsonBody(req: Request): Promise<{ text: string; body: Record<
 
 /**
  * Send a POST to /v1/<path> on a host that has the requested model, and hand back Ollama's answer as
- * it arrives. The body goes through as the client sent it. Closing the client's connection stops the
- * request on the host.
+ * it arrives. The body goes through as the client sent it, except that an alias is replaced by its
+ * model, since Ollama doesn't know it. Closing the client's connection stops the request on the host.
  */
 export async function forward(req: Request, path: string): Promise<Response> {
-  const { text, body } = await readJsonBody(req);
-  const model = typeof body.model === "string" ? body.model.trim() : "";
-  if (!model) throw new GatewayError(400, `"model" is required`);
-  const st = await hostFor(model);
+  const { text: sent, body } = await readJsonBody(req);
+  const asked = typeof body.model === "string" ? body.model.trim() : "";
+  if (!asked) throw new GatewayError(400, `"model" is required`);
+  const alias = findAlias(asked);
+  const model = alias?.model ?? asked;
+  const text = alias ? JSON.stringify({ ...body, model }) : sent;
+  const st = await hostFor(model, asked);
   const id = st.inst.id;
 
   const timeout = new AbortController();
@@ -207,7 +275,8 @@ export async function forward(req: Request, path: string): Promise<Response> {
     throw new GatewayError(502, `the proxy in front of Ollama on ${st.inst.name} refused the dashboard's key`);
   }
 
-  const headers = new Headers({ "x-paddock-host": id });
+  // which host answered, and with which model when the app named an alias
+  const headers = new Headers({ "x-paddock-host": id, "x-paddock-model": model });
   for (const h of ["content-type", "cache-control"]) {
     const v = up.headers.get(h);
     if (v) headers.set(h, v);
@@ -238,10 +307,11 @@ export async function forward(req: Request, path: string): Promise<Response> {
   return new Response(stream, { status: up.status, headers });
 }
 
-/** GET /v1/models/<model>: the model if any reachable host has it. */
+/** GET /v1/models/<model>: the model, or an alias, if a reachable host has the model. */
 export async function oneModel(model: string) {
-  const name = fullName(model);
-  const found = (await catalog()).find((m) => m.id === name);
+  const alias = findAlias(model);
+  const name = alias?.model ?? fullName(model);
+  const found = (await fleetModels()).find((m) => m.id === name);
   if (!found) throw new GatewayError(404, `The model '${model}' does not exist on any reachable host`, "model_not_found");
-  return modelObject(found);
+  return modelObject({ id: alias?.name ?? found.id, created: found.created });
 }
