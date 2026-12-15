@@ -20,7 +20,7 @@ The browser uses a session cookie. Scripts, Home Assistant and cron jobs use an 
 | POST | `/api/auth/password` | `{current, password}`; `current` is optional during the forced first-login change |
 | POST | `/api/auth/logout` | Clears the session cookie |
 | GET | `/api/healthz` | `{ok, version, agent_protocol: {min, max}, storage_ok}`: the dashboard's version, the [agent protocols](#agent-protocol) it supports, and `storage_ok: false` while it fails to save to its database (details in `/api/storage`); no login required |
-| GET | `/api/storage` | `{failures}`: what the dashboard is failing to save to `paddock.db` right now, oldest first; empty when every write works. Each is `{area, label, loss, error, since, last, count}`: `area` is `history`, `events`, `alerts`, `requests`, `audit`, `jobs`, `benchmarks` or `model_sizes`, `loss` says what is lost meanwhile, `since` and `last` are the first and latest failure (unix seconds). An area clears on its next successful write |
+| GET | `/api/storage` | `{failures}`: what the dashboard is failing to save to `paddock.db` right now, oldest first; empty when every write works. Each is `{area, label, loss, error, since, last, count}`: `area` is `history`, `events`, `alerts`, `requests`, `audit`, `jobs`, `benchmarks`, `model_sizes` or `gateway`, `loss` says what is lost meanwhile, `since` and `last` are the first and latest failure (unix seconds). An area clears on its next successful write |
 | GET | `/metrics` | Prometheus metrics; needs the scrape token instead of a login, and is off unless configured. See [Prometheus](prometheus.md) |
 
 `PADDOCK_AUTH=off` disables dashboard authentication, and every request has admin rights. Only use it when another layer protects access. See [Login](configuration.md#login). Unauthenticated API requests normally return 401, and failed requests use a JSON `detail` field.
@@ -77,13 +77,14 @@ The OpenAI-compatible `/v1` endpoints are described on their own page: [Gateway]
 | POST | `/v1/completions` | The same |
 | POST | `/v1/embeddings` | The same |
 
-The gateway's aliases and model list, for the **Gateway** page. Sessions and API tokens only; gateway keys get 403.
+The gateway's aliases, model list and request log, for the **Gateway** page. Sessions and API tokens only; gateway keys get 403.
 
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `/api/gateway/aliases` | `{aliases}`, each `{name, model}` |
 | PUT | `/api/gateway/aliases` | `{aliases}` replaces the list (admins). 400 with the reason for a bad name or model, a duplicate name (whatever the case) or more than 200. Logged as `gateway.aliases` |
 | GET | `/api/gateway/models` | `{models}`: each model on a reachable host, `{id, created, hosts}`, with `hosts` as `{id, name, loaded}` |
+| GET | `/api/gateway/requests` | The [request log](gateway.md#request-log), newest first: `{requests, next}`. `?limit=` 1 to 500 (default 50), `?before=<id>` for older ones; `next` is the id to pass, or null at the end. Each is `{id, t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms}`: `outcome` is `ok`, `failed`, `interrupted` (cut off mid-answer) or `cancelled` (the app hung up), `candidates` is how many hosts had the model, and `attempts` lists the hosts tried as `{host, name, reason, error}`, with `reason` as `loaded`, `fits`, `loaded-busy` or `not-loaded` |
 
 ## Users
 

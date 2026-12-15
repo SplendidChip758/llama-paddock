@@ -48,6 +48,8 @@
  *        pull:    "normal" | "stall" (stops making progress) | "fail" (error line mid-stream)
  *                 | "drop" (connection cut mid-stream)
  *        create:  "normal" | "stall" | "fail"
+ *        v1:      what POST /v1/... does while the rest of Ollama works: "normal" | "error" (HTTP 500)
+ *                 | "drop" (connection cut before an answer) | "cut" (cut after a streamed answer's first words)
  *        pull_seconds, ollama_key (string or null), agent_token,
  *        ollama_version, agent_version (null: /stats leaves the version out, like agents before 0.6.0;
  *                     below 0.8.0 there is no /gpu-check, /gpu/reload-uvm or /runner-starts either, as in those agents)
@@ -285,6 +287,7 @@ const SCENARIO_VALUES = {
   agent: ["up", "down", "hang", "error", "bad-token", "malformed", "no-handshake"],
   pull: ["normal", "stall", "fail", "drop"],
   create: ["normal", "stall", "fail"],
+  v1: ["normal", "error", "drop", "cut"],
   agent_update: ["normal", "fail", "none"],
   agent_platform: ["linux", "windows"],
 };
@@ -306,7 +309,7 @@ function makeHost(n, o) {
     pullSeconds: o.pullSeconds,
     /** milliseconds per streamed token, so hosts compare differently side by side */
     tokenMs: 20 + 10 * (n - 1),
-    scenario: { ollama: "up", agent: "up", pull: "normal", create: "normal", agent_update: repoAgentUpdates() ? "normal" : "none" },
+    scenario: { ollama: "up", agent: "up", pull: "normal", create: "normal", v1: "normal", agent_update: repoAgentUpdates() ? "normal" : "none" },
     /** the updater's last run, as the agent's GET /update reports it */
     update: { state: "idle" },
     gpus: Array.from({ length: o.gpus[n - 1] }, (_, i) => ({
@@ -665,8 +668,17 @@ function v1Need(h, res, name) {
   return m;
 }
 
+/** The "v1" scenario's failures before an answer begins. */
+function v1Fails(h, res) {
+  if (h.scenario.v1 === "error") v1Error(res, 500, "simulated runner failure");
+  else if (h.scenario.v1 === "drop") res.destroy();
+  else return false;
+  return true;
+}
+
 async function v1Answer(h, req, res, kind) {
   const body = await readBody(req);
+  if (v1Fails(h, res)) return;
   const m = v1Need(h, res, body.model);
   if (!m) return;
   await v1Load(h, m);
@@ -691,8 +703,9 @@ async function v1Answer(h, req, res, kind) {
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   const object = kind === "chat" ? "chat.completion.chunk" : "text_completion";
   const send = (choices) => !closed && res.write(`data: ${JSON.stringify({ ...head, object, choices })}\n\n`);
-  for (const word of words) {
+  for (const [i, word] of words.entries()) {
     if (closed) return void h.answersStopped++;
+    if (i === 3 && h.scenario.v1 === "cut") return void res.destroy();
     send([choice(word, null, true)]);
     await sleep(h.tokenMs);
   }
@@ -702,6 +715,7 @@ async function v1Answer(h, req, res, kind) {
 
 async function v1Embeddings(h, req, res) {
   const body = await readBody(req);
+  if (v1Fails(h, res)) return;
   const m = v1Need(h, res, body.model);
   if (!m) return;
   await v1Load(h, m);
@@ -1281,6 +1295,7 @@ async function applyScenario(h, patch) {
   if (patch.agent_update) h.scenario.agent_update = patch.agent_update;
   if (patch.agent_platform) h.agentPlatform = patch.agent_platform;
   if (patch.create) h.scenario.create = patch.create;
+  if (patch.v1) h.scenario.v1 = patch.v1;
   if (patch.ollama) await setOllama(h, patch.ollama);
   if (patch.agent) await setAgent(h, patch.agent);
   console.log(`paddock-sim: ${h.id} ${JSON.stringify(patch)}`);

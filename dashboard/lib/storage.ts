@@ -4,7 +4,7 @@
  * clears on its next successful write. Shown on every page, by /api/storage, /api/healthz
  * (storage_ok) and /metrics.
  */
-export type StorageArea = "history" | "events" | "alerts" | "requests" | "audit" | "jobs" | "benchmarks" | "model_sizes";
+export type StorageArea = "history" | "events" | "alerts" | "requests" | "audit" | "jobs" | "benchmarks" | "model_sizes" | "gateway";
 
 /** What the user loses while the area can't be saved. */
 const AREAS: Record<StorageArea, { label: string; loss: string }> = {
@@ -16,6 +16,7 @@ const AREAS: Record<StorageArea, { label: string; loss: string }> = {
   jobs: { label: "jobs", loss: "a restart may lose running pulls and creates" },
   benchmarks: { label: "benchmarks", loss: "benchmark results may be lost" },
   model_sizes: { label: "model sizes", loss: "fit estimates don't learn from what's loaded" },
+  gateway: { label: "gateway request log", loss: "gateway requests in this time aren't listed" },
 };
 
 export interface StorageFailure {

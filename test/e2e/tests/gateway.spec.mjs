@@ -38,3 +38,24 @@ test("an admin names a model with an alias on the Gateway page", async ({ page, 
   await expect(page.getByText("No aliases yet.")).toBeVisible();
   expect((await (await request.get("/api/gateway/aliases")).json()).aliases).toEqual([]);
 });
+
+test("the Gateway page lists a request with the host it went to", async ({ page, request }) => {
+  const made = await request.post("/api/tokens", { data: { name: "e2e-gateway-log", kind: "gateway", scopes: ["gateway:invoke"] } });
+  expect(made.status()).toBe(201);
+  const { id, token } = await made.json();
+  try {
+    await page.goto("/gateway");
+    const r = await fetch(new URL("/v1/chat/completions", page.url()), {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "llama3.2:3b", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(r.status).toBe(200);
+    await r.text();
+    const log = page.locator(".card").filter({ has: page.getByRole("heading", { name: "Requests" }) });
+    const row = log.getByRole("row").filter({ hasText: "llama3.2:3b" }).first();
+    await expect(row).toContainText("model loaded");
+    await expect(row.locator(".chip.ok")).toHaveText("200");
+  } finally {
+    await request.delete(`/api/tokens/${id}`);
+  }
+});

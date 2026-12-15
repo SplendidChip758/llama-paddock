@@ -1044,3 +1044,42 @@ export interface FleetModel {
   created: number;
   hosts: { id: string; name: string; loaded: boolean }[];
 }
+
+/**
+ * Why the gateway chose a host. loaded: the model is loaded and has room · fits: idle, and the model fits its free
+ * GPU memory · loaded-busy: loaded, but every slot is taken · not-loaded: it has to load, perhaps in place of another
+ */
+export type GatewayReason = "loaded" | "fits" | "loaded-busy" | "not-loaded";
+
+/** ok · failed: an error answer, the host's or the gateway's · interrupted: cut off mid-answer · cancelled: the app hung up */
+export type GatewayOutcome = "ok" | "failed" | "interrupted" | "cancelled";
+
+/** One host a gateway request was sent to. */
+export interface GatewayAttempt {
+  host: string;
+  /** its name at the time */
+  name: string;
+  reason: GatewayReason;
+  /** what went wrong there, such as "unreachable" or "answered 500"; null when it answered */
+  error: string | null;
+}
+
+/** A request in the gateway's log. The last attempt is the host that answered, if any did. */
+export interface GatewayRequest {
+  id: number;
+  /** when it arrived, unix seconds */
+  t: number;
+  path: string;
+  /** the name the app sent: a model or an alias */
+  asked: string;
+  model: string;
+  /** the status the app got; 499 when it hung up before an answer */
+  status: number;
+  outcome: GatewayOutcome;
+  /** reachable hosts that had the model */
+  candidates: number;
+  attempts: GatewayAttempt[];
+  /** until the answer began; null when none did */
+  first_ms: number | null;
+  duration_ms: number;
+}

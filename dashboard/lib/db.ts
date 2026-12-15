@@ -5,7 +5,7 @@ import fs from "node:fs";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { dataDir, dataFile } from "./store";
 import type {
-  AgentRequest, AlertKind, FitMeasurement, AlertSilence, AuditEntry, AlertTransition, BenchConditions, BenchRun, BenchSpec, HistoryPoint, HostEvent, JobInfo, JobState,
+  AgentRequest, AlertKind, FitMeasurement, AlertSilence, AuditEntry, AlertTransition, BenchConditions, BenchRun, BenchSpec, GatewayAttempt, GatewayRequest, HistoryPoint, HostEvent, JobInfo, JobState,
   RequestCount,
 } from "./types";
 
@@ -112,6 +112,16 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (instance, digest, context, settings)
   ) WITHOUT ROWID;
   CREATE INDEX model_sizes_digest ON model_sizes (digest);
+  `,
+  `
+  -- gateway_requests: what came in on /v1 and where it went. attempts: the hosts tried, in order, as JSON (GatewayAttempt[]).
+  -- Never holds prompts, answers or keys.
+  CREATE TABLE gateway_requests (
+    id INTEGER PRIMARY KEY, t REAL NOT NULL, path TEXT NOT NULL, asked TEXT NOT NULL, model TEXT NOT NULL,
+    status INTEGER NOT NULL, outcome TEXT NOT NULL, candidates INTEGER NOT NULL, attempts TEXT NOT NULL,
+    first_ms REAL, duration_ms REAL NOT NULL
+  );
+  CREATE INDEX gateway_requests_t ON gateway_requests (t);
   `,
 ];
 
@@ -316,6 +326,7 @@ export function maintainHistory(retentionDays: number, now = Date.now() / 1000) 
     trimEvents(d, Math.floor(now - retentionDays * DAY));
     trimAlertTransitions(d, Math.floor(now - retentionDays * DAY));
     d.prepare("DELETE FROM requests WHERE t < ?").run(Math.floor(now - retentionDays * DAY));
+    d.prepare("DELETE FROM gateway_requests WHERE t < ?").run(Math.floor(now - retentionDays * DAY));
   });
 }
 
@@ -713,6 +724,20 @@ export function recordModelSizes(rows: (FitMeasurement & { digest: string })[]) 
 export function modelSizes(digest: string): FitMeasurement[] {
   return db().prepare("SELECT instance, context, settings, size, size_vram, t FROM model_sizes WHERE digest = ? ORDER BY t")
     .all(digest) as unknown as FitMeasurement[];
+}
+
+// ============================================================================ gateway request log
+export function insertGatewayRequest(r: Omit<GatewayRequest, "id">) {
+  db().prepare(`INSERT INTO gateway_requests (t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(r.t, r.path, r.asked, r.model, r.status, r.outcome, r.candidates, JSON.stringify(r.attempts), r.first_ms, r.duration_ms);
+}
+
+/** Newest first; `before` is the id to continue from. */
+export function listGatewayRequests(limit: number, before?: number): GatewayRequest[] {
+  const rows = db().prepare("SELECT * FROM gateway_requests WHERE id < ? ORDER BY id DESC LIMIT ?")
+    .all(before ?? Number.MAX_SAFE_INTEGER, limit) as unknown as (Omit<GatewayRequest, "attempts"> & { attempts: string })[];
+  return rows.map((r) => ({ ...r, attempts: JSON.parse(r.attempts) as GatewayAttempt[] }));
 }
 
 // ============================================================================ audit log

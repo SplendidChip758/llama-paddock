@@ -1,14 +1,16 @@
 import "server-only";
+import { insertGatewayRequest } from "./db";
 import { HttpError } from "./http-error";
 import { getState, ollama, ollamaHeaders, paddock } from "./server";
+import { saveFailed, saved } from "./storage";
 import { readJson, writeJson } from "./store";
-import type { Alias, FleetModel, TagModel } from "./types";
+import type { Alias, FleetModel, GatewayAttempt, GatewayOutcome, GatewayReason, GatewayRequest, TagModel } from "./types";
 
 // The OpenAI-compatible gateway (#22): /v1 on the dashboard, forwarded to Ollama's own /v1 endpoints
 // on a host that has the model. Requests and answers pass through unchanged, streams included, so
 // whatever Ollama's /v1 supports (tools, JSON schemas, images) works without the dashboard knowing it.
 // Keys are gateway credentials (lib/credentials.ts), checked in proxy.ts before a route runs.
-// Choosing between hosts is kept simple here; scoring, failover and the routing log are #24.
+// A host that fails before its answer begins is replaced by another (#24), and each request is logged.
 
 type HostState = ReturnType<typeof getState>;
 
@@ -54,10 +56,10 @@ interface Tags {
   reading: Promise<void> | null;
 }
 
-const g = globalThis as unknown as { __paddockGateway?: { tags: Map<string, Tags>; inflight: Map<string, number> } };
+const g = globalThis as unknown as { __paddockGateway?: { tags: Map<string, Tags>; inflight: Map<string, number>; failed: Map<string, number> } };
 
 function gw() {
-  g.__paddockGateway ??= { tags: new Map(), inflight: new Map() };
+  g.__paddockGateway ??= { tags: new Map(), inflight: new Map(), failed: new Map() };
   return g.__paddockGateway;
 }
 
@@ -168,41 +170,93 @@ export function saveAliases(input: unknown): Alias[] {
 /** The alias a request names, if any. Names compare without regard to case, as they're checked for duplicates. */
 const findAlias = (name: string) => aliases().find((a) => a.name.toLowerCase() === name.toLowerCase());
 
-// ============================================================================ choosing a host
-const inflight = (id: string) => gw().inflight.get(id) ?? 0;
+// ============================================================================ choosing a host (#24)
+/** A request goes to at most this many hosts, so one that fails everywhere doesn't work through the fleet. */
+const MAX_ATTEMPTS = 3;
+/** A host that failed a model goes to the back of the line for that model this long, or until it answers for it. */
+const FAILED_MS = 30_000;
+/** A model takes more memory than its file: the context and buffers come on top. */
+const LOAD_FACTOR = 1.2;
+const MIB = 1024 * 1024;
 
-/**
- * A reachable host that has the model: one that has it loaded first, then the one with the fewest
- * gateway requests running, then the order of the hosts list.
- */
-async function pick(model: string, recheck: boolean): Promise<HostState | null> {
-  const name = fullName(model);
-  const hosts = reachable();
-  const have = await Promise.all(hosts.map(async (st) => {
-    const loaded = st.ps.some((m) => m.name === name);
-    const installed = loaded || (await readTags(st, recheck ? TAGS_RECHECK_MS : TAGS_FRESH_MS)).some((m) => m.name === name);
-    return { st, loaded, installed };
-  }));
-  const order = new Map(hosts.map((st, i) => [st.inst.id, i]));
-  const best = have
-    .filter((h) => h.installed)
-    .sort((a, b) => Number(b.loaded) - Number(a.loaded) || inflight(a.st.inst.id) - inflight(b.st.inst.id) || order.get(a.st.inst.id)! - order.get(b.st.inst.id)!);
-  return best[0]?.st ?? null;
+const inflight = (id: string) => gw().inflight.get(id) ?? 0;
+const failKey = (id: string, model: string) => `${id} ${model}`;
+
+/** Requests one loaded model answers at once: OLLAMA_NUM_PARALLEL where the agent reports it, else Ollama's default of 1. */
+const slots = (st: HostState) => Math.max(1, Math.floor(Number(st.env()?.OLLAMA_NUM_PARALLEL)) || 1);
+
+/** Free GPU memory in bytes over all GPUs, or null without a working agent or a GPU it can read. */
+function freeVram(st: HostState): number | null {
+  const gpus = st.agent_ok && st.stats?.nvidia?.available ? st.stats.nvidia.gpus : [];
+  let free: number | null = null;
+  for (const x of gpus) {
+    if (x.mem_total_mib !== null && x.mem_used_mib !== null) free = (free ?? 0) + Math.max(0, x.mem_total_mib - x.mem_used_mib) * MIB;
+  }
+  return free;
 }
 
-/** `asked` is the name the app sent, for the error: an alias's name rather than its model's. */
-export async function hostFor(model: string, asked = model): Promise<HostState> {
-  const st = (await pick(model, false)) ?? (await pick(model, true));
-  if (!st) {
-    const what = asked === model ? `The model '${model}'` : `The model '${model}' (alias '${asked}')`;
-    throw new GatewayError(404, `${what} does not exist on any reachable host`, "model_not_found");
+interface Choice {
+  st: HostState;
+  reason: GatewayReason;
+}
+
+/** Best first. A full host with the model loaded comes after an idle one that can load it without unloading another. */
+const RANK: Record<GatewayReason, number> = { loaded: 0, fits: 1, "loaded-busy": 2, "not-loaded": 3 };
+
+/**
+ * The reachable hosts that have the model and weren't tried yet, best first. Hosts that failed this model
+ * moments ago come last, then RANK decides, then the fewest gateway requests running, then the most free
+ * GPU memory (which a loaded model no longer needs), then the order of the hosts list.
+ */
+async function rank(model: string, maxAgeMs: number, tried: Set<string>): Promise<Choice[]> {
+  const name = fullName(model);
+  const hosts = reachable().filter((st) => !tried.has(st.inst.id));
+  const tags = await Promise.all(hosts.map((st) => readTags(st, maxAgeMs)));
+  // nothing is awaited from here on, so the counts are those of this moment
+  const now = Date.now();
+  return hosts
+    .flatMap((st, order) => {
+      const loaded = st.ps.some((m) => m.name === name);
+      const tag = tags[order].find((m) => m.name === name);
+      if (!loaded && !tag) return [];
+      const running = inflight(st.inst.id);
+      const free = freeVram(st);
+      const reason: GatewayReason = loaded ? (running < slots(st) ? "loaded" : "loaded-busy")
+        : running === 0 && free !== null && tag!.size * LOAD_FACTOR <= free ? "fits" : "not-loaded";
+      const failed = now - (gw().failed.get(failKey(st.inst.id, name)) ?? 0) < FAILED_MS;
+      return [{ st, reason, failed, running, free: loaded ? 0 : free ?? -1, order }];
+    })
+    .sort((a, b) => Number(a.failed) - Number(b.failed) || RANK[a.reason] - RANK[b.reason] || a.running - b.running || b.free - a.free || a.order - b.order);
+}
+
+/** Count a request on a host until the returned function is called (more than once is fine). */
+function occupy(id: string): () => void {
+  const counts = gw().inflight;
+  counts.set(id, inflight(id) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    counts.set(id, Math.max(0, inflight(id) - 1));
+  };
+}
+
+// ============================================================================ request log (#24)
+/** Keep one request in paddock.db: names, times and the routing decision, never the prompt, the answer or an error's text. */
+function logRequest(r: Omit<GatewayRequest, "id">) {
+  try {
+    insertGatewayRequest(r);
+    saved("gateway");
+  } catch (e) {
+    saveFailed("gateway", e);
   }
-  return st;
 }
 
 // ============================================================================ forwarding
-/** Loading a large model from a slow disk can take minutes before the first byte comes back. */
-const FIRST_BYTE_TIMEOUT_MS = 600_000;
+/** Loading a large model from a slow disk can take minutes before the first byte comes back. Node's fetch() allows no more than this. */
+const FIRST_BYTE_TIMEOUT_MS = 300_000;
+/** How long a host must fail its polls before a request waiting on it goes to another: one missed poll is not enough. */
+const OFFLINE_MS = 5_000;
 /** A request body larger than this is refused before anything is sent to a host. */
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -225,10 +279,66 @@ async function readJsonBody(req: Request): Promise<{ text: string; body: Record<
   return { text, body: body as Record<string, unknown> };
 }
 
+/** Answers that may go better on another host: it's overloaded or broken, its model was deleted, or a proxy refused the dashboard. */
+const retryable = (status: number) => status >= 500 || [401, 403, 404, 429].includes(status);
+
+/** Why a host didn't answer, and what the app hears if no other host does. */
+class HostFailure extends Error {
+  constructor(public why: string, public answer: GatewayError, public retry = true) {
+    super(why);
+  }
+}
+
+/** fetch()'s own limit of 5 minutes can run out first; that is a slow host, not an unreachable one. */
+const isFetchTimeout = (e: unknown) => (e as { cause?: { code?: string } })?.cause?.code === "UND_ERR_HEADERS_TIMEOUT";
+
+interface Answer {
+  up: Response;
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  /** the first part of the body: once it's here the answer has begun, and no other host is tried */
+  first: Uint8Array | null;
+}
+
+/** Send the request to one host and wait for its answer to begin. `others`: there is another host to turn to. */
+async function attempt(req: Request, st: HostState, path: string, text: string, others: boolean): Promise<Answer> {
+  const { name } = st.inst;
+  const timeout = new AbortController();
+  const offline = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), FIRST_BYTE_TIMEOUT_MS);
+  // a host can hang with the connection open: the polls notice long before the timeout does
+  let since: number | null = null;
+  const watch = others ? setInterval(() => {
+    since = st.ollama_ok ? null : since ?? Date.now();
+    if (since !== null && Date.now() - since >= OFFLINE_MS) offline.abort();
+  }, 1000) : undefined;
+  try {
+    const up = await fetch(`${st.inst.ollama_url}/v1/${path}`, {
+      method: "POST",
+      headers: ollamaHeaders(st.inst, true),
+      body: text,
+      signal: AbortSignal.any([req.signal, timeout.signal, offline.signal]),
+      cache: "no-store",
+    });
+    const reader = up.body?.getReader() ?? null;
+    const first = reader ? (await reader.read()).value ?? null : null;
+    return { up, reader, first };
+  } catch (e) {
+    if (req.signal.aborted) throw e;
+    // it may still be working on it, so it isn't given to a second host as well
+    if (timeout.signal.aborted || isFetchTimeout(e)) throw new HostFailure("timed out", new GatewayError(504, `${name} didn't start answering in time`), false);
+    throw new HostFailure(offline.signal.aborted ? "stopped responding" : "unreachable", new GatewayError(502, `${name} is unreachable`));
+  } finally {
+    clearTimeout(timer);
+    clearInterval(watch);
+  }
+}
+
 /**
  * Send a POST to /v1/<path> on a host that has the requested model, and hand back Ollama's answer as
  * it arrives. The body goes through as the client sent it, except that an alias is replaced by its
- * model, since Ollama doesn't know it. Closing the client's connection stops the request on the host.
+ * model, since Ollama doesn't know it. A host that fails before its answer begins is replaced by the
+ * next best one; after that a failure ends the answer, since the app already has part of it.
+ * Closing the client's connection stops the request on the host.
  */
 export async function forward(req: Request, path: string): Promise<Response> {
   const { text: sent, body } = await readJsonBody(req);
@@ -237,74 +347,126 @@ export async function forward(req: Request, path: string): Promise<Response> {
   const alias = findAlias(asked);
   const model = alias?.model ?? asked;
   const text = alias ? JSON.stringify({ ...body, model }) : sent;
-  const st = await hostFor(model, asked);
-  const id = st.inst.id;
 
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), FIRST_BYTE_TIMEOUT_MS);
-  const counts = gw().inflight;
-  counts.set(id, inflight(id) + 1);
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    clearTimeout(timer);
-    counts.set(id, Math.max(0, inflight(id) - 1));
+  const started = Date.now();
+  const tried = new Set<string>();
+  const attempts: GatewayAttempt[] = [];
+  let candidates = 0;
+  let firstMs: number | null = null;
+  let logged = false;
+  const log = (status: number, outcome: GatewayOutcome) => {
+    if (logged) return;
+    logged = true;
+    logRequest({
+      // names come from the app: cut, so a bad one can't fill the database
+      t: started / 1000, path: `/v1/${path}`, asked: asked.slice(0, 200), model: fullName(model).slice(0, 200), status, outcome, candidates, attempts,
+      first_ms: firstMs, duration_ms: Date.now() - started,
+    });
   };
 
-  let up: Response;
-  try {
-    up = await fetch(`${st.inst.ollama_url}/v1/${path}`, {
-      method: "POST",
-      headers: ollamaHeaders(st.inst, true),
-      body: text,
-      signal: AbortSignal.any([req.signal, timeout.signal]),
-      cache: "no-store",
-    });
-  } catch (e) {
-    release();
-    if (req.signal.aborted) throw e;
-    if (timeout.signal.aborted) throw new GatewayError(504, `${st.inst.name} didn't start answering in time`);
-    throw new GatewayError(502, `${st.inst.name} is unreachable`);
-  }
-  clearTimeout(timer);
-  // 401/403 come from a proxy in front of Ollama: the client's key was fine, the host's wasn't
-  if (up.status === 401 || up.status === 403) {
-    release();
-    await up.body?.cancel();
-    throw new GatewayError(502, `the proxy in front of Ollama on ${st.inst.name} refused the dashboard's key`);
-  }
+  let last: GatewayError | null = null;
+  for (;;) {
+    let choices = await rank(model, TAGS_FRESH_MS, tried);
+    // a model nobody seems to have may have been pulled since
+    if (!choices.length && !tried.size) choices = await rank(model, TAGS_RECHECK_MS, tried);
+    if (!tried.size) candidates = choices.length;
+    const choice = choices[0];
+    if (!choice) {
+      const what = alias ? `The model '${model}' (alias '${asked}')` : `The model '${model}'`;
+      const e = last ?? new GatewayError(404, `${what} does not exist on any reachable host`, "model_not_found");
+      log(e.status, "failed");
+      throw e;
+    }
+    const { st, reason } = choice;
+    const { id, name } = st.inst;
+    // counted before anything is awaited, so requests arriving together spread out
+    const release = occupy(id);
+    tried.add(id);
+    const others = choices.length > 1 && tried.size < MAX_ATTEMPTS;
+    const entry: GatewayAttempt = { host: id, name, reason, error: null };
+    attempts.push(entry);
+    const failed = gw().failed;
+    const key = failKey(id, fullName(model));
 
-  // which host answered, and with which model when the app named an alias
-  const headers = new Headers({ "x-paddock-host": id, "x-paddock-model": model });
-  for (const h of ["content-type", "cache-control"]) {
-    const v = up.headers.get(h);
-    if (v) headers.set(h, v);
-  }
-  if (!up.body) {
-    release();
-    return new Response(null, { status: up.status, headers });
-  }
-  const reader = up.body.getReader();
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(c) {
-      try {
-        const { value, done } = await reader.read();
-        if (done) {
-          release();
-          c.close();
-        } else c.enqueue(value);
-      } catch (e) {
-        release();
-        c.error(e);
-      }
-    },
-    cancel(reason) {
+    let answer: Answer;
+    try {
+      answer = await attempt(req, st, path, text, others);
+    } catch (e) {
       release();
-      return reader.cancel(reason);
-    },
-  });
-  return new Response(stream, { status: up.status, headers });
+      if (!(e instanceof HostFailure)) {
+        log(499, "cancelled");
+        throw e;
+      }
+      entry.error = e.why;
+      failed.set(key, Date.now());
+      if (others && e.retry) {
+        last = e.answer;
+        continue;
+      }
+      log(e.answer.status, "failed");
+      throw e.answer;
+    }
+
+    const { up, reader, first } = answer;
+    if (retryable(up.status)) {
+      entry.error = `answered ${up.status}`;
+      failed.set(key, Date.now());
+      // 401/403 come from a proxy in front of Ollama: the client's key was fine, the host's wasn't
+      const denied = up.status === 401 || up.status === 403;
+      if (others || denied) {
+        release();
+        await reader?.cancel().catch(() => {});
+        last = new GatewayError(502, denied ? `the proxy in front of Ollama on ${name} refused the dashboard's key` : `${name} answered with status ${up.status}`);
+        if (others) continue;
+        log(502, "failed");
+        throw last;
+      }
+    } else failed.delete(key);
+    firstMs = Date.now() - started;
+
+    // which host answered, and with which model when the app named an alias
+    const headers = new Headers({ "x-paddock-host": id, "x-paddock-model": model });
+    for (const h of ["content-type", "cache-control"]) {
+      const v = up.headers.get(h);
+      if (v) headers.set(h, v);
+    }
+    const finish = (outcome: GatewayOutcome) => {
+      release();
+      log(up.status, outcome);
+    };
+    const complete: GatewayOutcome = up.ok ? "ok" : "failed";
+    if (!reader || !first) {
+      finish(complete);
+      return new Response(null, { status: up.status, headers });
+    }
+    let pending: Uint8Array | null = first;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (pending) {
+          c.enqueue(pending);
+          pending = null;
+          return;
+        }
+        try {
+          const { value, done } = await reader.read();
+          if (done) {
+            finish(complete);
+            c.close();
+          } else c.enqueue(value);
+        } catch (e) {
+          const gone = req.signal.aborted;
+          if (!gone) entry.error = "cut off mid-answer";
+          finish(gone ? "cancelled" : "interrupted");
+          c.error(e);
+        }
+      },
+      cancel(r) {
+        finish("cancelled");
+        return reader.cancel(r);
+      },
+    });
+    return new Response(stream, { status: up.status, headers });
+  }
 }
 
 /** GET /v1/models/<model>: the model, or an alias, if a reachable host has the model. */
