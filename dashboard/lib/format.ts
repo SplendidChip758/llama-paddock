@@ -92,3 +92,11 @@ export async function copyText(text: string): Promise<boolean> {
     }
   }
 }
+
+/** A duration in milliseconds: "340 ms", "2.1 s", "3m 5s". */
+export function fmtMs(ms: number): string {
+  if (ms < 1) return `${Math.round(ms * 1000)} µs`;
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+}

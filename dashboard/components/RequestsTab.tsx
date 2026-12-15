@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { api, fmtNum, instPath } from "@/lib/format";
+import { api, fmtMs, fmtNum, instPath } from "@/lib/format";
 import type { InstanceSnapshot, RequestLogPage, RequestSummary } from "@/lib/types";
 import { whenText } from "./AlertBits";
 import { usePaddock } from "./PaddockProvider";
@@ -17,13 +17,6 @@ const TOP = 10;
 const API_TOP = 50;
 const PAGE = 25;
 type Table = "clients" | "endpoints" | "models";
-
-function fmtMs(ms: number): string {
-  if (ms < 1) return `${Math.round(ms * 1000)} µs`;
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
-}
 
 const errPct = (count: number, errors: number) => (count ? `${((errors / count) * 100).toFixed(errors && errors < count / 100 ? 1 : 0)}%` : "–");
 

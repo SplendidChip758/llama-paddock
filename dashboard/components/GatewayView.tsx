@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, copyText } from "@/lib/format";
-import type { Alias, FleetModel } from "@/lib/types";
+import { api, copyText, fmtMs } from "@/lib/format";
+import type { Alias, FleetModel, GatewayReason, GatewayRequest } from "@/lib/types";
+import { whenText } from "./AlertBits";
 import { usePaddock } from "./PaddockProvider";
 
 /** Same rule as ALIAS_NAME in lib/gateway.ts, so a bad name is caught before saving. */
@@ -88,7 +89,7 @@ export function GatewayView() {
           <div className="sub">
             An OpenAI-compatible API for apps such as Open WebUI. Give them the base URL{" "}
             <span className="mono">{baseUrl}</span> and a gateway key from <Link href="/tokens">API tokens</Link>.
-            Each request goes to a host that has the model.
+            Each request goes to the best host that has the model, and to another if that one fails before answering.
           </div>
         </div>
         <button className="btn" onClick={copy}>Copy base URL</button>
@@ -173,7 +174,7 @@ export function GatewayView() {
         <h3 style={{ marginTop: 0 }}>Models in the fleet</h3>
         <div className="hint" style={{ marginBottom: 12 }}>
           What apps can ask for, as <span className="mono">/v1/models</span> lists it: every model on a host whose Ollama answers.
-          A highlighted host has the model loaded, and gets the request first.
+          A highlighted host has the model loaded, and gets requests first while it has room.
         </div>
         {models === null ? (
           <div className="empty">{error ? "Couldn't load the models." : "Loading…"}</div>
@@ -201,11 +202,103 @@ export function GatewayView() {
           </div>
         )}
       </div>
+
+      <RequestLog />
     </>
   );
 }
 
-/** The hosts that have a model; the ones with it loaded are highlighted, since they get requests first. */
+const PAGE = 25;
+const REFRESH_MS = 5_000;
+
+const REASONS: Record<GatewayReason, string> = {
+  loaded: "model loaded",
+  fits: "idle, model fits its free GPU memory",
+  "loaded-busy": "model loaded, but busy",
+  "not-loaded": "model not loaded",
+};
+
+const result = (r: GatewayRequest) =>
+  r.outcome === "cancelled" ? { text: "stopped by the app", cls: "" }
+    : r.outcome === "interrupted" ? { text: "cut off", cls: "bad" }
+    : { text: String(r.status), cls: r.outcome === "ok" ? "ok" : "bad" };
+
+/** Where each request went and why, newest first. */
+function RequestLog() {
+  const [rows, setRows] = useState<GatewayRequest[] | null>(null);
+  const [limit, setLimit] = useState(PAGE);
+  const [more, setMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let stale = false;
+    const load = async () => {
+      try {
+        const r = await api<{ requests: GatewayRequest[]; next: number | null }>(`/api/gateway/requests?limit=${limit}`);
+        if (stale) return;
+        setRows(r.requests);
+        setMore(r.next !== null);
+        setError(null);
+      } catch (e) {
+        if (!stale) setError((e as Error).message);
+      }
+    };
+    load();
+    const t = setInterval(load, REFRESH_MS);
+    return () => {
+      stale = true;
+      clearInterval(t);
+    };
+  }, [limit]);
+
+  return (
+    <div className="card">
+      <h3 style={{ marginTop: 0 }}>Requests</h3>
+      <div className="hint" style={{ marginBottom: 12 }}>
+        Which host got each request, and why. Prompts and answers aren&apos;t kept.
+      </div>
+      {error && <div className="notice bad">{error}</div>}
+      {rows === null ? (
+        <div className="empty">{error ? "Couldn't load the requests." : "Loading…"}</div>
+      ) : rows.length === 0 ? (
+        <div className="empty">No requests yet.</div>
+      ) : (
+        <div className="tablewrap">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Model</th><th>Host</th><th>Result</th><th className="num">First response</th><th className="num">Total</th></tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => {
+                const res = result(r);
+                return (
+                  <tr key={r.id}>
+                    <td className="mono" title={new Date(r.t * 1000).toLocaleString()}>{whenText(r.t)}</td>
+                    <td className="mono" title={r.path}>{r.asked === r.model ? r.model : `${r.asked} → ${r.model}`}</td>
+                    <td>
+                      {r.attempts.length === 0 ? <span className="faint">no host has it</span> : r.attempts.map((a, i) => (
+                        <div key={i}>
+                          {a.name} <span className="faint">{REASONS[a.reason]}{i === 0 && r.candidates > 1 ? `, 1 of ${r.candidates} hosts` : ""}</span>
+                          {a.error && <span className="bad-text"> · {a.error}</span>}
+                        </div>
+                      ))}
+                    </td>
+                    <td><span className={`chip ${res.cls}`}>{res.text}</span></td>
+                    <td className="num">{r.first_ms === null ? "–" : fmtMs(r.first_ms)}</td>
+                    <td className="num">{fmtMs(r.duration_ms)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {more && limit < 500 && <button className="btn sm" style={{ marginTop: 10 }} onClick={() => setLimit((n) => Math.min(500, n * 2))}>Show more</button>}
+    </div>
+  );
+}
+
+/** The hosts that have a model; the ones with it loaded are highlighted, since they get requests first while they have room. */
 function HostChips({ hosts }: { hosts: FleetModel["hosts"] }) {
   return (
     <div className="chips">
