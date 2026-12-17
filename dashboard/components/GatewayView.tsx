@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, copyText, fmtMs, fmtNum } from "@/lib/format";
 import type { Alias, FleetModel, GatewayReason, GatewayRequest, GatewayUsage } from "@/lib/types";
 import { whenText } from "./AlertBits";
+import { GatewayRouting } from "./GatewayRouting";
 import { usePaddock } from "./PaddockProvider";
 
 /** Same rule as ALIAS_NAME in lib/gateway.ts, so a bad name is caught before saving. */
@@ -170,7 +171,14 @@ export function GatewayView() {
         <datalist id="gateway-models">
           {(models ?? []).map((m) => <option key={m.id} value={m.id} />)}
         </datalist>
+        {/* what a routing rule can name */}
+        <datalist id="gateway-targets">
+          {(saved ?? []).map((a) => <option key={a.name} value={a.name} />)}
+          {(models ?? []).map((m) => <option key={m.id} value={m.id} />)}
+        </datalist>
       </div>
+
+      <GatewayRouting />
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Models in the fleet</h3>
@@ -362,9 +370,9 @@ function RequestLog({ only, onClear }: { only: KeyRef | null; onClear: () => voi
                     <td>{r.key_name ?? <span className="faint">–</span>}</td>
                     <td className="mono" title={r.path}>{r.asked === r.model ? r.model : `${r.asked} → ${r.model}`}</td>
                     <td>
-                      {r.attempts.length === 0 ? <span className="faint">{r.status === 403 ? "this key can't use it" : "no host has it"}</span> : r.attempts.map((a, i) => (
+                      {r.attempts.length === 0 ? <span className="faint">{r.status === 403 ? "this key can't use it" : r.status === 429 ? "over the key's limit" : "no host available"}</span> : r.attempts.map((a, i) => (
                         <div key={i}>
-                          {a.name} <span className="faint">{REASONS[a.reason]}{i === 0 && r.candidates > 1 ? `, 1 of ${r.candidates} hosts` : ""}</span>
+                          {a.name} <span className="faint">{a.group ? `${a.group}, ` : ""}{REASONS[a.reason]}{i === 0 && r.candidates > 1 ? `, 1 of ${r.candidates} hosts` : ""}</span>
                           {a.error && <span className="bad-text"> · {a.error}</span>}
                         </div>
                       ))}

@@ -3,7 +3,7 @@ export const FORMAT: number;
 export const MIN_PASSPHRASE: number;
 export const SECTIONS: readonly ImportSection[];
 
-export type ImportSection = "hosts" | "users" | "tokens" | "rules" | "channels" | "clients" | "dismissals" | "config";
+export type ImportSection = "hosts" | "users" | "tokens" | "rules" | "channels" | "clients" | "dismissals" | "aliases" | "routing" | "config";
 export type ImportAction = "add" | "replace" | "skip";
 
 export interface ImportItem {

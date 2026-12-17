@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ago, api, untilText, copyText } from "@/lib/format";
-import type { Alias, FleetModel } from "@/lib/types";
+import type { Alias, FleetModel, GatewayRouting, KeyLimits } from "@/lib/types";
 import { usePaddock } from "./PaddockProvider";
 import { Drawer } from "./ui";
 
@@ -15,8 +15,11 @@ interface Token {
   expires: string | null;
   last_used: string | null;
   expired: boolean;
-  /** gateway keys: the models and aliases it may use, null for all */
+  /** gateway keys only, as the limits below */
   models?: string[] | null;
+  groups?: string[] | null;
+  requests_per_minute?: number | null;
+  max_concurrent?: number | null;
   /** only when an admin lists everyone's */
   user?: string | null;
 }
@@ -34,6 +37,16 @@ const ACCESS_HELP: Record<Access, string> = {
 const accessLabel = (t: Token) =>
   t.kind === "gateway" ? "gateway (/v1)" : t.kind !== "api" ? t.kind : t.scopes.includes("api:write") ? "read and write" : "read only";
 
+const NO_LIMITS: KeyLimits = { models: null, groups: null, requests_per_minute: null, max_concurrent: null };
+
+/** What a gateway key is limited to, one line each. */
+const limitLines = (t: Token): string[] => [
+  ...(t.models ? [`Models: ${t.models.join(", ")}`] : []),
+  ...(t.groups ? [`Hosts in ${t.groups.join(", ")}`] : []),
+  ...(t.requests_per_minute ? [`${t.requests_per_minute} request${t.requests_per_minute === 1 ? "" : "s"} a minute`] : []),
+  ...(t.max_concurrent ? [`${t.max_concurrent} request${t.max_concurrent === 1 ? "" : "s"} at once`] : []),
+];
+
 /** Where apps send gateway requests: OpenAI client libraries call this their base URL. */
 const gatewayUrl = () => `${window.location.origin}/v1`;
 
@@ -43,6 +56,7 @@ export function TokensView() {
   const [all, setAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<Token | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // shown once, right after it is created
   const [fresh, setFresh] = useState<{ name: string; token: string; gateway: boolean } | null>(null);
@@ -160,7 +174,7 @@ export function TokensView() {
                   <tr key={t.id}>
                     <td><b>{t.name}</b> <span className="faint mono" title="Token id">{t.id.slice(0, 8)}</span></td>
                     {all && <td>{t.user ?? "–"}</td>}
-                    <td><span className="chip" title={t.scopes.join(", ")}>{accessLabel(t)}</span>{t.models && <div className="hint mono">{t.models.join(", ")}</div>}</td>
+                    <td><span className="chip" title={t.scopes.join(", ")}>{accessLabel(t)}</span>{limitLines(t).map((l) => <div key={l} className="hint">{l}</div>)}</td>
                     <td>{ago(t.created)}</td>
                     <td>{t.last_used ? ago(t.last_used) : <span className="faint">never</span>}</td>
                     <td>
@@ -170,6 +184,7 @@ export function TokensView() {
                     </td>
                     <td>
                       <div className="actions">
+                        {admin && t.kind === "gateway" && <button className="btn sm" onClick={() => setEditing(t)}>Limits</button>}
                         <button className="danger sm" disabled={busy === t.id} onClick={() => revoke(t)}>Revoke</button>
                       </div>
                     </td>
@@ -181,6 +196,17 @@ export function TokensView() {
         )}
       </div>
 
+      {editing && (
+        <EditLimits
+          token={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            toast("Limits saved", "ok");
+            load();
+          }}
+        />
+      )}
       {adding && (
         <NewToken
           admin={admin}
@@ -202,17 +228,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
   const [days, setDays] = useState("90");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // a gateway key's models: null for all
-  const [models, setModels] = useState<string[] | null>(null);
-  const [choices, setChoices] = useState<string[] | null>(null);
-  const limited = access === "gateway" && models !== null;
-
-  useEffect(() => {
-    if (!limited || choices) return;
-    Promise.all([api<{ aliases: Alias[] }>("/api/gateway/aliases"), api<{ models: FleetModel[] }>("/api/gateway/models")])
-      .then(([a, m]) => setChoices([...a.aliases.map((x) => x.name), ...m.models.map((x) => x.id)]))
-      .catch((e) => setError((e as Error).message));
-  }, [limited, choices]);
+  const [limits, setLimits] = useState<KeyLimits>(NO_LIMITS);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -221,7 +237,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
     try {
       const r = await api<{ name: string; token: string }>("/api/tokens", {
         method: "POST",
-        body: { name: name.trim(), kind: ACCESS_KIND[access], scopes: ACCESS_SCOPES[access], expires_days: days ? Number(days) : null, ...(limited ? { models } : {}) },
+        body: { name: name.trim(), kind: ACCESS_KIND[access], scopes: ACCESS_SCOPES[access], expires_days: days ? Number(days) : null, ...(access === "gateway" ? limits : {}) },
       });
       onCreated(r.name, r.token, access === "gateway");
     } catch (err) {
@@ -252,29 +268,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
           </select>
           <div className="hint">{ACCESS_HELP[access]}</div>
         </label>
-        {access === "gateway" && (
-          <label className="field">
-            <span>Models</span>
-            <select value={limited ? "some" : "all"} onChange={(e) => setModels(e.target.value === "all" ? null : [])}>
-              <option value="all">Every model</option>
-              <option value="some">Only the ones I pick</option>
-            </select>
-          </label>
-        )}
-        {limited && (
-          <fieldset className="field" style={{ border: 0, padding: 0, margin: "0 0 14px" }}>
-            <legend className="hint">An alias keeps working when you change the model behind it.</legend>
-            {choices === null ? <div className="hint">Loading…</div>
-              : choices.length === 0 ? <div className="hint">No reachable host has a model.</div>
-              : choices.map((m) => (
-                <label key={m} className="row" style={{ gap: 8 }}>
-                  <input type="checkbox" checked={models.includes(m)}
-                    onChange={(e) => setModels(e.target.checked ? [...models, m] : models.filter((x) => x !== m))} />
-                  <span className="mono">{m}</span>
-                </label>
-              ))}
-          </fieldset>
-        )}
+        {access === "gateway" && <LimitFields value={limits} onChange={setLimits} />}
         <label className="field">
           <span>Expires</span>
           <select value={days} onChange={(e) => setDays(e.target.value)}>
@@ -290,9 +284,120 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
         </div>
         <div className="row" style={{ marginTop: 20 }}>
           <span className="grow" />
-          <button type="submit" className="btn primary" disabled={busy || !name.trim() || (limited && !models.length)}>{busy ? "Creating…" : "Create token"}</button>
+          <button type="submit" className="btn primary" disabled={busy || !name.trim() || (access === "gateway" && incomplete(limits))}>{busy ? "Creating…" : "Create token"}</button>
         </div>
       </form>
     </Drawer>
+  );
+}
+
+/** A list was asked for, but nothing is picked yet. */
+const incomplete = (l: KeyLimits) => l.models?.length === 0 || l.groups?.length === 0;
+
+function EditLimits({ token, onClose, onSaved }: { token: Token; onClose: () => void; onSaved: () => void }) {
+  const [limits, setLimits] = useState<KeyLimits>({
+    models: token.models ?? null, groups: token.groups ?? null,
+    requests_per_minute: token.requests_per_minute ?? null, max_concurrent: token.max_concurrent ?? null,
+  });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`/api/tokens/${encodeURIComponent(token.id)}`, { method: "PATCH", body: limits });
+      onSaved();
+    } catch (err) {
+      setError((err as Error).message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Drawer open onClose={onClose}>
+      <form onSubmit={submit} autoComplete="off">
+        <div className="drawer-head">
+          <h3>Limits of {token.name}</h3>
+          <button type="button" className="ghost" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+        {error && <div className="notice bad">{error}</div>}
+        <LimitFields value={limits} onChange={setLimits} />
+        <div className="hint">They apply from the key&apos;s next request. The key itself stays the same.</div>
+        <div className="row" style={{ marginTop: 20 }}>
+          <span className="grow" />
+          <button type="submit" className="btn primary" disabled={busy || incomplete(limits)}>{busy ? "Saving…" : "Save limits"}</button>
+        </div>
+      </form>
+    </Drawer>
+  );
+}
+
+/** What a gateway key may use, and how much. */
+function LimitFields({ value, onChange }: { value: KeyLimits; onChange: (v: KeyLimits) => void }) {
+  const [models, setModels] = useState<string[] | null>(null);
+  const [groups, setGroups] = useState<string[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    Promise.all([
+      api<{ aliases: Alias[] }>("/api/gateway/aliases"), api<{ models: FleetModel[] }>("/api/gateway/models"), api<GatewayRouting>("/api/gateway/routing"),
+    ]).then(([a, m, r]) => {
+      setModels([...a.aliases.map((x) => x.name), ...m.models.map((x) => x.id)]);
+      setGroups(r.groups.map((g) => g.name));
+    }).catch((e) => setError((e as Error).message));
+  }, []);
+
+  const number = (field: "requests_per_minute" | "max_concurrent", label: string, max: number) => (
+    <label className="field">
+      <span>{label}</span>
+      <input type="number" min={1} max={max} step={1} value={value[field] ?? ""} placeholder="no limit"
+        onChange={(e) => onChange({ ...value, [field]: e.target.value ? Number(e.target.value) : null })} />
+    </label>
+  );
+
+  return (
+    <>
+      {error && <div className="notice bad">{error}</div>}
+      <Pick label="Models" all="Every model" hint="An alias keeps working when you change the model behind it."
+        choices={models} value={value.models} onChange={(v) => onChange({ ...value, models: v })} />
+      <Pick label="Hosts" all="Every host" hint="Host groups, from the Gateway page." none="No host groups yet: add them on the Gateway page."
+        some="Only these host groups" choices={groups} value={value.groups} onChange={(v) => onChange({ ...value, groups: v })} />
+      {number("requests_per_minute", "Requests a minute", 10_000)}
+      {number("max_concurrent", "Requests at once", 1000)}
+    </>
+  );
+}
+
+/** Everything, or a picked list. */
+function Pick({ label, all, some = "Only the ones I pick", hint, none = "No reachable host has a model.", choices, value, onChange }: {
+  label: string; all: string; some?: string; hint: string; none?: string; choices: string[] | null; value: string[] | null; onChange: (v: string[] | null) => void;
+}) {
+  // picked earlier but gone or unreachable now: still listed, so it can be seen and unticked
+  const shown = choices && [...choices, ...(value ?? []).filter((v) => !choices.includes(v))];
+  return (
+    <>
+      <label className="field">
+        <span>{label}</span>
+        <select value={value ? "some" : "all"} onChange={(e) => onChange(e.target.value === "all" ? null : [])}>
+          <option value="all">{all}</option>
+          <option value="some">{some}</option>
+        </select>
+      </label>
+      {value && (
+        <fieldset className="field" style={{ border: 0, padding: 0, margin: "0 0 14px" }}>
+          <legend className="hint">{hint}</legend>
+          {shown === null ? <div className="hint">Loading…</div>
+            : shown.length === 0 ? <div className="hint">{none}</div>
+            : shown.map((m) => (
+              <label key={m} className="row" style={{ gap: 8 }}>
+                <input type="checkbox" checked={value.includes(m)} onChange={(e) => onChange(e.target.checked ? [...value, m] : value.filter((x) => x !== m))} />
+                <span className="mono">{m}</span>
+              </label>
+            ))}
+        </fieldset>
+      )}
+    </>
   );
 }

@@ -46,7 +46,8 @@ const USAGE = `Usage: paddock-backup <command> [options]
                       dashboard's Backup page. The current state is backed up
       --dry-run       Only list what would be added, replaced or skipped
       --only LIST     Only these parts, comma-separated: hosts, users, tokens,
-                      rules, channels, clients, dismissals, config
+                      rules, channels, clients, dismissals,
+                      aliases, routing, config
       --config        Also write config.yaml when the export's differs
   The passphrase is asked for, or read from --passphrase-file FILE or
   $PADDOCK_PASSPHRASE.

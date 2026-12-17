@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * Import a configuration export. `dry_run: true` only lists what would be added, replaced or
- * skipped. `sections` limits it (hosts, users, tokens, rules, channels, clients, dismissals, config).
+ * skipped. `sections` limits it (hosts, users, tokens, rules, channels, clients, dismissals, aliases, routing, config).
  * Also open to an admin who hasn't replaced the initial password yet, so a fresh install can start
  * from an export.
  */

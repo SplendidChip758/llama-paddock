@@ -1,12 +1,14 @@
 import "server-only";
 import { authEnabled, bearerToken } from "./auth";
-import { findByToken, type Credential } from "./credentials";
+import { findByToken, listCredentials, type Credential } from "./credentials";
 import { insertGatewayRequest } from "./db";
 import { HttpError } from "./http-error";
 import { getState, ollama, ollamaHeaders, paddock } from "./server";
 import { saveFailed, saved } from "./storage";
 import { readJson, writeJson } from "./store";
-import type { Alias, FleetModel, GatewayAttempt, GatewayOutcome, GatewayReason, GatewayRequest, TagModel } from "./types";
+import type {
+  Alias, FleetModel, GatewayAttempt, GatewayOutcome, GatewayReason, GatewayRequest, GatewayRouting, HostGroup, KeyLimits, RoutingRule, TagModel,
+} from "./types";
 
 // The OpenAI-compatible gateway (#22): /v1 on the dashboard, forwarded to Ollama's own /v1 endpoints
 // on a host that has the model. Requests and answers pass through unchanged, streams included, so
@@ -25,7 +27,8 @@ export function gatewayError(status: number, message: string, code: string | nul
 }
 
 class GatewayError extends Error {
-  constructor(public status: number, message: string, public code: string | null = null) {
+  /** retryAfter: seconds, for the Retry-After header, which client libraries wait for */
+  constructor(public status: number, message: string, public code: string | null = null, public retryAfter: number | null = null) {
     super(message);
   }
 }
@@ -36,7 +39,11 @@ export function gatewayHandle<A extends unknown[]>(fn: (...args: A) => Promise<R
     try {
       return await fn(...args);
     } catch (e) {
-      if (e instanceof GatewayError) return gatewayError(e.status, e.message, e.code);
+      if (e instanceof GatewayError) {
+        const r = gatewayError(e.status, e.message, e.code);
+        if (e.retryAfter !== null) r.headers.set("Retry-After", String(e.retryAfter));
+        return r;
+      }
       if (e instanceof HttpError) return gatewayError(e.status, e.message);
       if ((e as Error)?.name === "AbortError") return gatewayError(499, "the client went away");
       console.error("[llama-paddock] gateway:", e);
@@ -58,10 +65,18 @@ interface Tags {
   reading: Promise<void> | null;
 }
 
-const g = globalThis as unknown as { __paddockGateway?: { tags: Map<string, Tags>; inflight: Map<string, number>; failed: Map<string, number> } };
+/** A key's requests: how many are running, and when the last minute's started (ms). */
+interface KeyUse {
+  running: number;
+  started: number[];
+}
+
+const g = globalThis as unknown as {
+  __paddockGateway?: { tags: Map<string, Tags>; inflight: Map<string, number>; failed: Map<string, number>; keys: Map<string, KeyUse> };
+};
 
 function gw() {
-  g.__paddockGateway ??= { tags: new Map(), inflight: new Map(), failed: new Map() };
+  g.__paddockGateway ??= { tags: new Map(), inflight: new Map(), failed: new Map(), keys: new Map() };
   return g.__paddockGateway;
 }
 
@@ -112,20 +127,25 @@ export async function fleetModels(): Promise<FleetModel[]> {
 }
 
 /**
- * What /v1/models lists: every model in the fleet once, then each alias whose model is in it. An alias
- * whose model is on no reachable host is left out, as the model would be, and so is what the key can't use.
+ * What /v1/models lists: every model in the fleet once, then each alias whose model is in it, leaving out
+ * what this key would be refused, or what no host may serve.
  */
 export async function catalog(req: Request): Promise<{ id: string; created: number }[]> {
   const key = keyOf(req);
-  const models = (await fleetModels()).map(({ id, created }) => ({ id, created }));
+  const route = routing();
+  const models = await fleetModels();
   const byId = new Map(models.map((m) => [m.id, m]));
-  const all = aliases();
-  const byAlias = new Map(all.map((a) => [a.name, a.model]));
-  const named = all.flatMap((a) => {
-    const target = byId.get(a.model);
-    return target ? [{ id: a.name, created: target.created }] : [];
-  });
-  return [...models.filter((m) => mayUse(key, null, m.id)), ...named.filter((n) => mayUse(key, n.id, byAlias.get(n.id)!))];
+  const usable = (alias: string | null, m: FleetModel) => {
+    const tier = tiers(route, key, alias, m.id);
+    return mayUse(key, alias, m.id) && m.hosts.some((h) => tier(h.id) !== null);
+  };
+  return [
+    ...models.filter((m) => usable(null, m)).map(({ id, created }) => ({ id, created })),
+    ...aliases().flatMap((a) => {
+      const m = byId.get(a.model);
+      return m && usable(a.name, m) ? [{ id: a.name, created: m.created }] : [];
+    }),
+  ];
 }
 
 export const modelObject = (m: { id: string; created: number }) => ({ id: m.id, object: "model", created: m.created, owned_by: "llama-paddock" });
@@ -175,6 +195,109 @@ export function saveAliases(input: unknown): Alias[] {
 /** The alias a request names, if any. Names compare without regard to case, as they're checked for duplicates. */
 const findAlias = (name: string) => aliases().find((a) => a.name.toLowerCase() === name.toLowerCase());
 
+// ============================================================================ host groups and routing rules (#25)
+// A group names some hosts; a rule sends a model or an alias to groups, in order. Both are in one file,
+// since a rule means nothing without its groups.
+const ROUTING_FILE = "gateway-routing.json";
+const MAX_GROUPS = 50;
+const MAX_RULES = 200;
+
+/** Unlike unreadable aliases, unreadable rules stop the gateway: they may be what keeps a model off a host. */
+export function routing(): GatewayRouting {
+  let file: Partial<GatewayRouting> | null;
+  try {
+    file = readJson<Partial<GatewayRouting>>(ROUTING_FILE);
+  } catch (e) {
+    console.error(`[llama-paddock] can't read ${ROUTING_FILE}:`, e);
+    throw new HttpError(500, `the dashboard can't read its routing rules (${ROUTING_FILE})`);
+  }
+  return {
+    groups: (file?.groups ?? []).map((x) => ({ name: x.name, hosts: x.hosts ?? [] })),
+    rules: (file?.rules ?? []).map((x) => ({ match: x.match, groups: x.groups ?? [], others: x.others === true })),
+  };
+}
+
+/** A name a rule or a key refers to: an alias as it is, a model with its tag. `known`: names already stored, such as a removed alias's, stay as they are. */
+function targetName(input: unknown, field: string, known: string[] = []): string {
+  const name = typeof input === "string" ? input.trim() : "";
+  if (!MODEL_NAME.test(name)) throw new HttpError(400, `${field}: a model name such as qwen3:8b, or an alias`);
+  return findAlias(name)?.name ?? (known.includes(name) ? name : fullName(name));
+}
+
+/** Names of existing groups, each once and in the order given. */
+function groupNames(input: unknown, field: string, groups: HostGroup[]): string[] {
+  if (!Array.isArray(input) || !input.length) throw new HttpError(400, `${field}: a list of host groups`);
+  return [...new Set(input.map((x) => {
+    const found = groups.find((group) => group.name.toLowerCase() === String(x).toLowerCase());
+    if (!found) throw new HttpError(400, `${field}: there is no host group "${String(x).slice(0, 64)}"`);
+    return found.name;
+  }))];
+}
+
+/** Replace all groups and rules. */
+export function saveRouting(input: { groups?: unknown; rules?: unknown }): GatewayRouting {
+  if (!Array.isArray(input.groups) || input.groups.length > MAX_GROUPS) throw new HttpError(400, `groups: a list of up to ${MAX_GROUPS} {name, hosts}`);
+  if (!Array.isArray(input.rules) || input.rules.length > MAX_RULES) throw new HttpError(400, `rules: a list of up to ${MAX_RULES} {match, groups, others}`);
+  const before = routing();
+  const taken = new Set<string>();
+  const unique = (name: string, what: string) => {
+    if (taken.has(`${what} ${name.toLowerCase()}`)) throw new HttpError(400, `the ${what} "${name}" is listed twice`);
+    taken.add(`${what} ${name.toLowerCase()}`);
+    return name;
+  };
+
+  const groups = input.groups.map((x, i): HostGroup => {
+    const v = (x ?? {}) as Record<string, unknown>;
+    const name = typeof v.name === "string" ? v.name.trim() : "";
+    if (!ALIAS_NAME.test(name)) throw new HttpError(400, `groups[${i}].name: 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit`);
+    if (!Array.isArray(v.hosts)) throw new HttpError(400, `groups[${i}].hosts: a list of host ids`);
+    // a host removed since stays in the groups that had it: it may come back
+    const known = before.groups.flatMap((group) => group.hosts);
+    const hosts = [...new Set(v.hosts.map(String))];
+    const missing = hosts.find((id) => !paddock().instances.has(id) && !known.includes(id));
+    if (missing !== undefined) throw new HttpError(400, `groups[${i}].hosts: there is no host "${missing.slice(0, 64)}"`);
+    return { name: unique(name, "group"), hosts };
+  });
+  const rules = input.rules.map((x, i): RoutingRule => {
+    const v = (x ?? {}) as Record<string, unknown>;
+    const match = targetName(v.match, `rules[${i}].match`, before.rules.map((r) => r.match));
+    return { match: unique(match, "rule for"), groups: groupNames(v.groups, `rules[${i}].groups`, groups), others: v.others === true };
+  });
+  // a key's group can't disappear: the key would reach no host, without a word about why
+  for (const c of listCredentials((x) => !!x.groups)) {
+    const gone = c.groups!.find((name) => !groups.some((group) => group.name === name));
+    if (gone) throw new HttpError(409, `the key "${c.name}" is limited to the group "${gone}": change the key first`);
+  }
+  const next = { groups, rules };
+  writeJson(ROUTING_FILE, next);
+  return next;
+}
+
+interface Tier {
+  order: number;
+  group?: string;
+}
+
+/**
+ * Where each host stands for a request: the rule's first group before its second, then, if the rule
+ * allows, every other host; null for a host it must not go to. The alias's rule counts before its
+ * model's. A key limited to groups never leaves them, whatever the rule says.
+ */
+function tiers(route: GatewayRouting, key: Credential | null, alias: string | null, model: string): (host: string) => Tier | null {
+  const ruleFor = (name: string) => route.rules.find((r) => r.match.toLowerCase() === name.toLowerCase());
+  const rule = (alias !== null ? ruleFor(alias) : undefined) ?? ruleFor(fullName(model));
+  const hostsOf = (name: string) => route.groups.find((group) => group.name === name)?.hosts ?? [];
+  const allowed = key?.groups ? new Set(key.groups.flatMap(hostsOf)) : null;
+  const ordered = (rule?.groups ?? []).map((name) => ({ name, hosts: hostsOf(name) }));
+  return (host) => {
+    if (allowed && !allowed.has(host)) return null;
+    if (!rule) return { order: 0 };
+    const order = ordered.findIndex((group) => group.hosts.includes(host));
+    if (order >= 0) return { order, group: ordered[order].name };
+    return rule.others ? { order: ordered.length } : null;
+  };
+}
+
 // ============================================================================ keys (#26)
 const MAX_KEY_MODELS = 100;
 
@@ -200,17 +323,61 @@ function mayUse(key: Credential | null, alias: string | null, model: string): bo
 
 const refuseModel = (asked: string) => new GatewayError(403, `this key can't use the model '${asked}'`, "model_not_allowed");
 
-/** The models a new key is limited to: aliases as they are, models with their tag, so the two can't be mixed up. null for all. */
-export function checkModels(input: unknown): string[] | null {
-  if (input === undefined || input === null) return null;
-  if (!Array.isArray(input) || !input.length || input.length > MAX_KEY_MODELS) {
-    throw new HttpError(400, `models: a list of 1 to ${MAX_KEY_MODELS} models or aliases, or null for all`);
+/** A gateway key's limits from a request body. A field that is left out keeps its value in `now`; null lifts the limit. */
+export function checkLimits(body: Record<string, unknown>, now: KeyLimits = { models: null, groups: null, requests_per_minute: null, max_concurrent: null }): KeyLimits {
+  const field = <T>(name: keyof KeyLimits, check: (v: unknown) => T): T | null =>
+    body[name] === undefined ? now[name] as T | null : body[name] === null ? null : check(body[name]);
+  const whole = (name: string, max: number) => (v: unknown) => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > max) throw new HttpError(400, `${name}: a whole number from 1 to ${max}, or null for no limit`);
+    return v;
+  };
+  return {
+    models: field("models", (v) => {
+      if (!Array.isArray(v) || !v.length || v.length > MAX_KEY_MODELS) throw new HttpError(400, `models: a list of 1 to ${MAX_KEY_MODELS} models or aliases, or null for all`);
+      return [...new Set(v.map((x) => targetName(x, "models", now.models ?? [])))];
+    }),
+    groups: field("groups", (v) => groupNames(v, "groups", routing().groups)),
+    requests_per_minute: field("requests_per_minute", whole("requests_per_minute", 10_000)),
+    max_concurrent: field("max_concurrent", whole("max_concurrent", 1000)),
+  };
+}
+
+/** For the audit log. */
+export const limitsText = (l: KeyLimits): string => [
+  l.models ? `models ${l.models.join(", ")}` : "every model",
+  l.groups ? `groups ${l.groups.join(", ")}` : "every host",
+  ...(l.requests_per_minute ? [`${l.requests_per_minute} requests a minute`] : []),
+  ...(l.max_concurrent ? [`${l.max_concurrent} at once`] : []),
+].join("; ");
+
+const MINUTE_MS = 60_000;
+
+/** Count a request against its key's limits, or refuse it. Returns the function to call when the request ends. Counts are in memory. */
+function admit(key: Credential | null): () => void {
+  if (!key) return () => {};
+  const now = Date.now();
+  let use = gw().keys.get(key.id);
+  if (!use) gw().keys.set(key.id, (use = { running: 0, started: [] }));
+  const counted = use;
+  // counted for every key, so a limit set later applies to what is already running
+  counted.started = counted.started.filter((t) => now - t < MINUTE_MS);
+  const { max_concurrent: atOnce, requests_per_minute: perMinute } = key;
+  if (atOnce && counted.running >= atOnce) {
+    throw new GatewayError(429, `this key can have ${atOnce} request${atOnce === 1 ? "" : "s"} running at once; wait for one to finish`, "concurrency_limit_exceeded", 1);
   }
-  return [...new Set(input.map((x) => {
-    const name = typeof x === "string" ? x.trim() : "";
-    if (!MODEL_NAME.test(name)) throw new HttpError(400, "models: each a model name such as qwen3:8b, or an alias");
-    return findAlias(name)?.name ?? fullName(name);
-  }))];
+  if (perMinute && counted.started.length >= perMinute) {
+    // room comes when enough of the last minute's requests are a minute old
+    const next = counted.started[counted.started.length - perMinute] + MINUTE_MS - now;
+    throw new GatewayError(429, `this key can make ${perMinute} request${perMinute === 1 ? "" : "s"} a minute`, "rate_limit_exceeded", Math.max(1, Math.ceil(next / 1000)));
+  }
+  counted.running++;
+  counted.started.push(now);
+  let left = false;
+  return () => {
+    if (left) return;
+    left = true;
+    counted.running--;
+  };
 }
 
 // ============================================================================ choosing a host (#24)
@@ -241,17 +408,18 @@ function freeVram(st: HostState): number | null {
 interface Choice {
   st: HostState;
   reason: GatewayReason;
+  group?: string;
 }
 
 /** Best first. A full host with the model loaded comes after an idle one that can load it without unloading another. */
 const RANK: Record<GatewayReason, number> = { loaded: 0, fits: 1, "loaded-busy": 2, "not-loaded": 3 };
 
 /**
- * The reachable hosts that have the model and weren't tried yet, best first. Hosts that failed this model
- * moments ago come last, then RANK decides, then the fewest gateway requests running, then the most free
+ * The reachable hosts that have the model, may serve it and weren't tried yet, best first. Hosts that failed
+ * this model moments ago come last, then the routing rule's order counts, then RANK decides, then the fewest gateway requests running, then the most free
  * GPU memory (which a loaded model no longer needs), then the order of the hosts list.
  */
-async function rank(model: string, maxAgeMs: number, tried: Set<string>): Promise<Choice[]> {
+async function rank(model: string, maxAgeMs: number, tried: Set<string>, tier: (host: string) => Tier | null): Promise<Choice[]> {
   const name = fullName(model);
   const hosts = reachable().filter((st) => !tried.has(st.inst.id));
   const tags = await Promise.all(hosts.map((st) => readTags(st, maxAgeMs)));
@@ -261,15 +429,16 @@ async function rank(model: string, maxAgeMs: number, tried: Set<string>): Promis
     .flatMap((st, order) => {
       const loaded = st.ps.some((m) => m.name === name);
       const tag = tags[order].find((m) => m.name === name);
-      if (!loaded && !tag) return [];
+      const place = tier(st.inst.id);
+      if (!place || (!loaded && !tag)) return [];
       const running = inflight(st.inst.id);
       const free = freeVram(st);
       const reason: GatewayReason = loaded ? (running < slots(st) ? "loaded" : "loaded-busy")
         : running === 0 && free !== null && tag!.size * LOAD_FACTOR <= free ? "fits" : "not-loaded";
       const failed = now - (gw().failed.get(failKey(st.inst.id, name)) ?? 0) < FAILED_MS;
-      return [{ st, reason, failed, running, free: loaded ? 0 : free ?? -1, order }];
+      return [{ st, reason, group: place.group, tier: place.order, failed, running, free: loaded ? 0 : free ?? -1, order }];
     })
-    .sort((a, b) => Number(a.failed) - Number(b.failed) || RANK[a.reason] - RANK[b.reason] || a.running - b.running || b.free - a.free || a.order - b.order);
+    .sort((a, b) => Number(a.failed) - Number(b.failed) || a.tier - b.tier || RANK[a.reason] - RANK[b.reason] || a.running - b.running || b.free - a.free || a.order - b.order);
 }
 
 /** Count a request on a host until the returned function is called (more than once is fine). */
@@ -440,6 +609,7 @@ export async function forward(req: Request, path: string): Promise<Response> {
   const alias = findAlias(asked);
   const model = alias?.model ?? asked;
   const key = keyOf(req);
+  const tier = tiers(routing(), key, alias?.name ?? null, model);
   // ask for the token counts of a streamed answer; UsageReader takes them out again
   const options = body.stream_options && typeof body.stream_options === "object" ? body.stream_options as Record<string, unknown> : {};
   const addUsage = body.stream === true && options.include_usage !== true;
@@ -454,9 +624,12 @@ export async function forward(req: Request, path: string): Promise<Response> {
   let firstMs: number | null = null;
   let logged = false;
   let usage: UsageReader | null = null;
+  let leave = () => {};
+  /** Every way a request can end comes through here once. */
   const log = (status: number, outcome: GatewayOutcome) => {
     if (logged) return;
     logged = true;
+    leave();
     const tokens = usage?.counts();
     logRequest({
       // names come from the app: cut, so a bad one can't fill the database
@@ -470,27 +643,36 @@ export async function forward(req: Request, path: string): Promise<Response> {
     log(403, "failed");
     throw refuseModel(asked);
   }
+  try {
+    leave = admit(key);
+  } catch (e) {
+    log(429, "failed");
+    throw e;
+  }
 
   let last: GatewayError | null = null;
   for (;;) {
-    let choices = await rank(model, TAGS_FRESH_MS, tried);
+    let choices = await rank(model, TAGS_FRESH_MS, tried, tier);
     // a model nobody seems to have may have been pulled since
-    if (!choices.length && !tried.size) choices = await rank(model, TAGS_RECHECK_MS, tried);
+    if (!choices.length && !tried.size) choices = await rank(model, TAGS_RECHECK_MS, tried, tier);
     if (!tried.size) candidates = choices.length;
     const choice = choices[0];
     if (!choice) {
       const what = alias ? `The model '${model}' (alias '${asked}')` : `The model '${model}'`;
-      const e = last ?? new GatewayError(404, `${what} does not exist on any reachable host`, "model_not_found");
+      // say so when a rule or the key's groups are the reason, or nobody would think to look there
+      const elsewhere = !last && (await rank(model, TAGS_FRESH_MS, tried, () => ({ order: 0 }))).length > 0;
+      const why = elsewhere ? "is only on hosts that the routing rules or this key's host groups don't allow" : "does not exist on any reachable host";
+      const e = last ?? new GatewayError(404, `${what} ${why}`, "model_not_found");
       log(e.status, "failed");
       throw e;
     }
-    const { st, reason } = choice;
+    const { st, reason, group } = choice;
     const { id, name } = st.inst;
     // counted before anything is awaited, so requests arriving together spread out
     const release = occupy(id);
     tried.add(id);
     const others = choices.length > 1 && tried.size < MAX_ATTEMPTS;
-    const entry: GatewayAttempt = { host: id, name, reason, error: null };
+    const entry: GatewayAttempt = { host: id, name, reason, ...(group ? { group } : {}), error: null };
     attempts.push(entry);
     const failed = gw().failed;
     const failedKey = failKey(id, fullName(model));
@@ -584,7 +766,8 @@ export async function oneModel(req: Request, model: string) {
   const alias = findAlias(model);
   const name = alias?.model ?? fullName(model);
   if (!mayUse(keyOf(req), alias?.name ?? null, name)) throw refuseModel(model);
-  const found = (await fleetModels()).find((m) => m.id === name);
-  if (!found) throw new GatewayError(404, `The model '${model}' does not exist on any reachable host`, "model_not_found");
-  return modelObject({ id: alias?.name ?? found.id, created: found.created });
+  const id = alias?.name ?? name;
+  const found = (await catalog(req)).find((m) => m.id === id);
+  if (!found) throw new GatewayError(404, `The model '${model}' does not exist on any reachable host this key can use`, "model_not_found");
+  return modelObject(found);
 }

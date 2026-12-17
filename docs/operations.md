@@ -156,7 +156,7 @@ A **configuration export** moves the dashboard's setup to another install: one s
 | Users, with their password hashes and roles | Jobs, benchmarks and the audit log |
 | API tokens (as hashes: the tokens themselves keep working) | Silences |
 | Alert rules and channels, with the channels' URLs, tokens and SMTP passwords | The session key: everyone signs in again |
-| Request client names, dismissed security checks and gateway aliases | The service's env file |
+| Request client names, dismissed security checks, and gateway aliases, host groups and rules | The service's env file |
 | `config.yaml` | Theme choices, which each browser keeps |
 
 **Export** under **Backup** in the account menu (admins). The file is encrypted with a passphrase of at least 12 characters (scrypt and AES-256-GCM). Without the passphrase it can't be read or imported, and it can't be recovered. You can choose to export it unencrypted instead: the file then holds every agent token, key and password hash in plain text, so keep it where only you can read it and delete it once imported. Either way the export asks for your password, and it's recorded in the audit log.
@@ -175,7 +175,7 @@ From the shell, `paddock-backup` does the same:
 | Command | Does |
 |---|---|
 | `paddock-backup export <file>` | Writes the export to `<file>` (mode 600; `-` for standard output). It never overwrites a file. `--unencrypted` skips the passphrase |
-| `paddock-backup import <file>` | Imports an export. `--dry-run` only lists what would happen; `--only hosts,users,…` limits it to some parts (`hosts`, `users`, `tokens`, `rules`, `channels`, `clients`, `dismissals`, `aliases`, `config`); `--config` also writes `config.yaml` when it differs |
+| `paddock-backup import <file>` | Imports an export. `--dry-run` only lists what would happen; `--only hosts,users,…` limits it to some parts (`hosts`, `users`, `tokens`, `rules`, `channels`, `clients`, `dismissals`, `aliases`, `routing`, `config`); `--config` also writes `config.yaml` when it differs |
 
 The passphrase is asked for at the terminal, or read from `--passphrase-file FILE` (`-` for standard input) or `PADDOCK_PASSPHRASE`. `import` refuses while the dashboard runs, except with `--dry-run`: the installer's command stops and starts `llama-paddock` for you. Before an import changes anything, from the shell or the dashboard, it takes a full backup (reason `pre-import`, newest 3 kept), so `paddock-backup restore` undoes it. If that backup fails, the import doesn't run. With Docker, run it in a one-off container while the dashboard is stopped, as for a restore, with the file in a mounted directory.
 
