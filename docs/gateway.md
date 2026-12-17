@@ -2,21 +2,32 @@
 
 The dashboard serves an OpenAI-compatible API at `/v1`. Apps that talk to OpenAI, such as Open WebUI, Continue, LangChain or the OpenAI client libraries, can use your whole fleet through one URL and one key. The dashboard sends each request to an Ollama host that has the model, and passes the answer back as it arrives.
 
-The gateway is new and still growing: host groups, routing rules and per-key limits follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
+The gateway is new and still growing: request IDs, service classes and other providers follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
 
 ## Getting a key
 
 The gateway takes gateway keys only. A browser session or an API token can't call it, and a gateway key can't call the dashboard's own API.
 
 1. Open **API tokens** from the account menu and click **New token**.
-2. Name it after the app, choose **Gateway (/v1)** under **Access**, pick an expiry and click **Create token**. To limit the key to some models, choose them under **Models**.
+2. Name it after the app, choose **Gateway (/v1)** under **Access**, pick an expiry and click **Create token**. You can [limit what it may use](#limiting-a-key).
 3. Copy the key. It's shown once, with the base URL to give the app.
 
 Only admins can create gateway keys for now: running a model changes what is loaded on a host. Gateway keys are listed, expire and are revoked like [API tokens](api.md#api-tokens), and they're removed with their user.
 
-### Limiting a key to models
+### Limiting a key
 
-A key can use every model unless you pick some when you create it. `/v1/models` then lists only those, and a request for another gets 403. The choice can't be changed later: create a new key and revoke the old one.
+A key has no limits unless you set some when you create it, or later with **Limits** next to the key under **API tokens** (admins). A change applies from the key's next request, and the key itself stays the same.
+
+| Limit | What it does |
+|---|---|
+| **Models** | The key can use only the models and aliases you pick. `/v1/models` lists only those, and a request for another gets 403 |
+| **Hosts** | Its requests go only to hosts in the [groups](#host-groups-and-rules) you pick, whatever the rules say |
+| **Requests a minute** | More than this in any 60 seconds get 429, with `Retry-After` saying when there's room again |
+| **Requests at once** | More than this running at the same time get 429 |
+
+Most OpenAI client libraries wait and try again after a 429. Refused requests don't count towards the limits. The counts are kept in memory, so they start over when the dashboard restarts.
+
+For models:
 
 - Pick an **alias** to let the app use whatever the alias stands for, also after you point it at another model. The model's own name doesn't work with that key, unless you pick it too.
 - Pick a **model** to let the app use it by its name or through any alias of it.
@@ -56,11 +67,27 @@ Set aliases on the **Gateway** page (admins; viewers can read them). Names are u
 
 The **Gateway** page also shows the base URL, and every model in the fleet with the hosts that have it and where it's loaded.
 
+## Host groups and rules
+
+By default a model can go to any host that has it. To decide which hosts serve what, put hosts in **groups**, such as `gpu-big` or `office`, and add **rules** on the **Gateway** page under **Routing** (admins; viewers can read them).
+
+A rule names a model or an alias and the groups its requests go to, in order:
+
+- The first group's hosts come first. Inside a group, the host is [chosen as usual](#how-a-host-is-chosen).
+- The next group is used when no host in the ones before it can answer: they're unreachable, don't have the model, or just failed. A group that's only busy keeps its requests. To share the load between hosts, put them in the same group.
+- With **Any other host after that**, the rest of the fleet is the last resort. Without it, requests never leave the rule's groups, and get 404 when none of their hosts can answer.
+
+A model's rule also applies to its aliases, unless the alias has a rule of its own. A host can be in several groups. A group that a key is limited to can't be renamed or removed until the key is changed.
+
+For example, with `gpu-big` and `office` as groups, a rule that sends `qwen3:32b` to `gpu-big` only keeps the large model off the office PCs, and one that sends `fast` to `office`, then `gpu-big` keeps small chats away from the large GPUs while an office PC is up.
+
+Groups and rules are recorded in the audit log as `gateway.routing`, and travel with the [configuration export](operations.md#configuration-export).
+
 ## Endpoints
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/v1/models` | Every model installed on a reachable host, each listed once, and the aliases for them. A [limited key](#limiting-a-key-to-models) sees only its own |
+| GET | `/v1/models` | Every model installed on a reachable host, each listed once, and the aliases for them. A [limited key](#limiting-a-key) sees only its own |
 | GET | `/v1/models/{model}` | One model or alias, if a reachable host has the model |
 | POST | `/v1/chat/completions` | Chat, streamed with `"stream": true` |
 | POST | `/v1/completions` | Text completion |
@@ -72,7 +99,7 @@ Each answer has an `X-Paddock-Host` header with the ID of the host that answered
 
 ## How a host is chosen
 
-The gateway only uses hosts whose Ollama answered the dashboard's last poll, and only hosts that have the model installed. Among those it picks, in this order:
+The gateway only uses hosts whose Ollama answered the dashboard's last poll, and only hosts that have the model installed. [Rules](#host-groups-and-rules) and the key's host groups narrow that down further. Among those it picks, in this order:
 
 1. a host where the model is loaded and has room for another request;
 2. an idle host where the model isn't loaded, but fits in the free GPU memory;
@@ -120,10 +147,10 @@ Errors use OpenAI's shape, which client libraries show as the message:
 | 400 | The body isn't a JSON object, or has no `model` |
 | 401 | No key, or an unknown, revoked or expired one (`code: "bad_token"` or `"missing_key"`) |
 | 403 | The key isn't a gateway key, it's limited to other models (`code: "model_not_allowed"`), or a browser sent the request from another site |
-| 404 | No reachable host has the model (`code: "model_not_found"`) |
+| 404 | No reachable host has the model, or only hosts that a rule or the key's host groups don't allow (`code: "model_not_found"`) |
 | 413 | The body is over 32 MB |
 | 415 | The body isn't sent as `application/json` |
-| 429 | Too many failed keys from one address: wait as `Retry-After` says |
+| 429 | The key is over its [limit](#limiting-a-key) (`code: "rate_limit_exceeded"` or `"concurrency_limit_exceeded"`), or too many failed keys came from one address: wait as `Retry-After` says |
 | 502 | No host that was tried could be reached, or the proxy in front of Ollama refused the dashboard's key |
 | 504 | The host didn't start answering within 5 minutes. An answer that isn't streamed only starts once it's complete, so use `"stream": true` for long ones |
 

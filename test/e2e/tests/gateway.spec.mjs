@@ -17,13 +17,13 @@ test("an admin names a model with an alias on the Gateway page", async ({ page, 
   const name = page.getByLabel("Alias name").last();
   await name.fill("bad:name");
   await expect(page.getByText("no colon")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
 
   await name.fill("e2e-fast");
   await page.getByLabel("Model").last().fill("llama3.2:3b");
   const row = page.getByRole("row").filter({ has: page.getByLabel("Alias name") }).last();
   await expect(row.locator(".chip.ok")).toContainText("loaded");
-  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Aliases saved")).toBeVisible();
   await expect(llama).toContainText("e2e-fast");
   expect((await (await request.get("/api/gateway/aliases")).json()).aliases)
@@ -33,7 +33,7 @@ test("an admin names a model with an alias on the Gateway page", async ({ page, 
   await row.getByRole("button", { name: "Remove" }).click();
   await Promise.all([
     page.waitForResponse((r) => r.url().endsWith("/api/gateway/aliases") && r.request().method() === "PUT" && r.ok()),
-    page.getByRole("button", { name: "Save" }).click(),
+    page.getByRole("button", { name: "Save", exact: true }).click(),
   ]);
   await expect(page.getByText("No aliases yet.")).toBeVisible();
   expect((await (await request.get("/api/gateway/aliases")).json()).aliases).toEqual([]);
@@ -65,4 +65,36 @@ test("the Gateway page lists a request with the host it went to", async ({ page,
   } finally {
     await request.delete(`/api/tokens/${id}`);
   }
+});
+
+test("an admin groups hosts, routes a model to the group, and limits a key to it", async ({ page, request }) => {
+  await page.goto("/gateway");
+  await expect(page.getByText("No host groups yet")).toBeVisible();
+  await page.getByRole("button", { name: "Add group" }).click();
+  await page.getByLabel("Group name").fill("gpu-big");
+  await page.getByRole("checkbox", { name: "sim-2" }).check();
+  await page.getByRole("button", { name: "Add rule" }).click();
+  await page.getByRole("combobox", { name: "Model or alias" }).fill("llama3.2:3b");
+  await expect(page.getByRole("button", { name: "Save routing" })).toBeDisabled();
+  await page.getByLabel("Add a group to the rule").selectOption("gpu-big");
+  // a renamed group keeps its rule
+  await page.getByLabel("Group name").fill("gpu-large");
+  await page.getByRole("button", { name: "Save routing" }).click();
+  await expect(page.getByText("Routing saved")).toBeVisible();
+  expect(await (await request.get("/api/gateway/routing")).json())
+    .toEqual({ groups: [{ name: "gpu-large", hosts: ["sim-2"] }], rules: [{ match: "llama3.2:3b", groups: ["gpu-large"], others: true }] });
+
+  const key = await (await request.post("/api/tokens", { data: { name: "e2e-routed", kind: "gateway" } })).json();
+  await page.goto("/tokens");
+  const row = page.getByRole("row").filter({ hasText: "e2e-routed" });
+  await row.getByRole("button", { name: "Limits" }).click();
+  await page.getByLabel("Hosts").selectOption({ label: "Only these host groups" });
+  await page.getByRole("checkbox", { name: "gpu-large" }).check();
+  await page.getByLabel("Requests a minute").fill("30");
+  await page.getByRole("button", { name: "Save limits" }).click();
+  await expect(row).toContainText("Hosts in gpu-large");
+  await expect(row).toContainText("30 requests a minute");
+
+  expect((await request.delete(`/api/tokens/${key.id}`)).ok()).toBe(true);
+  expect((await request.put("/api/gateway/routing", { data: { groups: [], rules: [] } })).ok()).toBe(true);
 });

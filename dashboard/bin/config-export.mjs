@@ -17,7 +17,7 @@ export const MIN_PASSPHRASE = 12;
 const MAGIC = "llama-paddock-config";
 
 /** What an import can be limited to, in the order the plan lists them. */
-export const SECTIONS = ["hosts", "users", "tokens", "rules", "channels", "clients", "dismissals", "aliases", "config"];
+export const SECTIONS = ["hosts", "users", "tokens", "rules", "channels", "clients", "dismissals", "aliases", "routing", "config"];
 
 const FILES = {
   hosts: "hosts.json",
@@ -29,6 +29,7 @@ const FILES = {
   clients: "request-clients.json",
   dismissals: "security-dismissals.json",
   aliases: "gateway-aliases.json",
+  routing: "gateway-routing.json",
 };
 
 // ============================================================================ files
@@ -110,6 +111,7 @@ export function collect({ dataDir, configPath }) {
     client_names: record(readJson(dataDir, FILES.clients)?.names),
     security_dismissals: list(readJson(dataDir, FILES.dismissals)?.dismissals),
     gateway_aliases: list(readJson(dataDir, FILES.aliases)?.aliases),
+    gateway_routing: record(readJson(dataDir, FILES.routing)),
     config_yaml: readText(configPath),
   };
 }
@@ -368,6 +370,23 @@ export function planImport(config, { dataDir, configPath, sections = SECTIONS, c
       check: (a) => (!a || typeof a.name !== "string" || typeof a.model !== "string" ? "needs a name and a model" : null),
     });
     if (aliases) writes[FILES.aliases] = { aliases };
+  }
+
+  // ----- gateway host groups and routing rules, by name
+  if (want.has("routing")) {
+    const current = record(readJson(dataDir, FILES.routing));
+    const incoming = record(config.gateway_routing);
+    const groups = merge("routing", list(current.groups), list(incoming.groups), {
+      key: (g) => `group:${String(g.name).toLowerCase()}`,
+      label: (g) => `group ${g.name}`,
+      check: (g) => (!g || typeof g.name !== "string" || !Array.isArray(g.hosts) ? "needs a name and hosts" : null),
+    });
+    const rules = merge("routing", list(current.rules), list(incoming.rules), {
+      key: (r) => `rule:${String(r.match).toLowerCase()}`,
+      label: (r) => `rule for ${r.match}`,
+      check: (r) => (!r || typeof r.match !== "string" || !Array.isArray(r.groups) ? "needs a model and groups" : null),
+    });
+    if (groups || rules) writes[FILES.routing] = { groups: groups ?? list(current.groups), rules: rules ?? list(current.rules) };
   }
 
   // ----- config.yaml, whole

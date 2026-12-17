@@ -769,6 +769,7 @@ export const AUDIT_ACTIONS = {
   "user.remove": "Removed user",
   "token.create": "Created token",
   "token.revoke": "Revoked token",
+  "token.update": "Changed a gateway key's limits",
   "host.add": "Added host",
   "host.edit": "Edited host",
   "host.remove": "Removed host",
@@ -804,6 +805,7 @@ export const AUDIT_ACTIONS = {
   "dashboard.channel": "Switched release channel",
   "dashboard.auto_update": "Changed automatic updates",
   "gateway.aliases": "Changed gateway aliases",
+  "gateway.routing": "Changed gateway routing",
 } as const;
 export type AuditAction = keyof typeof AUDIT_ACTIONS;
 
@@ -1037,6 +1039,39 @@ export interface Alias {
   model: string;
 }
 
+/** Hosts under one name, for routing rules and keys (#25). */
+export interface HostGroup {
+  name: string;
+  /** host ids */
+  hosts: string[];
+}
+
+/** Where requests for a model or an alias go (#25). */
+export interface RoutingRule {
+  /** an alias, or a model with its tag */
+  match: string;
+  /** group names: the next is used when no host of the ones before it can answer */
+  groups: string[];
+  /** after the groups, use any other host that has the model */
+  others: boolean;
+}
+
+export interface GatewayRouting {
+  groups: HostGroup[];
+  rules: RoutingRule[];
+}
+
+/** What a gateway key is limited to; null for no limit. */
+export interface KeyLimits {
+  /** models (with their tag) and aliases */
+  models: string[] | null;
+  /** host groups */
+  groups: string[] | null;
+  requests_per_minute: number | null;
+  /** requests running at the same time */
+  max_concurrent: number | null;
+}
+
 /** A model installed somewhere in the fleet, as the gateway sees it: on reachable hosts only. */
 export interface FleetModel {
   id: string;
@@ -1060,6 +1095,8 @@ export interface GatewayAttempt {
   /** its name at the time */
   name: string;
   reason: GatewayReason;
+  /** the host group of the routing rule that led here; missing without one */
+  group?: string;
   /** what went wrong there, such as "unreachable" or "answered 500"; null when it answered */
   error: string | null;
 }
@@ -1076,7 +1113,7 @@ export interface GatewayRequest {
   /** the status the app got; 499 when it hung up before an answer */
   status: number;
   outcome: GatewayOutcome;
-  /** reachable hosts that had the model */
+  /** reachable hosts that had the model and were allowed by the routing rules and the key */
   candidates: number;
   attempts: GatewayAttempt[];
   /** until the answer began; null when none did */

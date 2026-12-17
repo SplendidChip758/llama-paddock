@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import type { Role } from "./auth";
 import { HttpError } from "./http-error";
 import { mtimeOf, readJson, writeJson } from "./store";
+import type { KeyLimits } from "./types";
 
 const FILE = "credentials.json";
 
@@ -66,8 +67,11 @@ export interface Credential {
   created: number;
   expires: number | null;
   last_used: number | null;
-  /** Gateway keys: the models (with their tag) and aliases it may use; missing for all. See checkModels() in lib/gateway.ts. */
+  /** Gateway keys: what they're limited to, each missing for no limit. See checkLimits() in lib/gateway.ts. */
   models?: string[];
+  groups?: string[];
+  requests_per_minute?: number;
+  max_concurrent?: number;
 }
 
 interface CredentialsFile {
@@ -137,8 +141,8 @@ export interface NewCredential {
   scopes: unknown;
   /** Days until it expires; null for never. */
   expiresDays: unknown;
-  /** Gateway keys only, already checked; null for every model. */
-  models?: string[] | null;
+  /** Gateway keys only, already checked. */
+  limits?: KeyLimits;
 }
 
 function checkScopes(kind: CredentialKind, role: Role, scopes: unknown): Scope[] {
@@ -158,13 +162,33 @@ function checkExpiry(days: unknown): number | null {
   return nowS() + n * 86400;
 }
 
+export const limitsOf = (c: Credential): KeyLimits => ({
+  models: c.models ?? null, groups: c.groups ?? null,
+  requests_per_minute: c.requests_per_minute ?? null, max_concurrent: c.max_concurrent ?? null,
+});
+
+/** Only the limits that are set, as a credential stores them. */
+const setLimits = (l?: KeyLimits): Partial<Credential> => Object.fromEntries(Object.entries(l ?? {}).filter(([, v]) => v !== null));
+
+/** Replace a gateway key's limits. They apply from its next request. */
+export function updateLimits(id: string, limits: KeyLimits): Credential {
+  const list = load().credentials;
+  const c = list.find((x) => x.id === id);
+  if (!c) throw new HttpError(404, "no such token");
+  const { models: _m, groups: _g, requests_per_minute: _r, max_concurrent: _c, ...rest } = c;
+  const next: Credential = { ...rest, ...setLimits(limits) };
+  save(list.map((x) => (x === c ? next : x)));
+  return next;
+}
+
 /** Returns the token, the only time it exists outside the client that receives it. */
 export function createCredential(x: NewCredential): { token: string; credential: Credential } {
   if (!CREATABLE_KINDS.includes(x.kind)) throw new HttpError(400, `${x.kind} tokens can't be created yet`);
   const name = String(x.name ?? "").trim();
   if (!name || name.length > MAX_NAME) throw new HttpError(400, `name: 1 to ${MAX_NAME} characters`);
   const scopes = checkScopes(x.kind, x.role, x.scopes);
-  if (x.models && x.kind !== "gateway") throw new HttpError(400, "models: only a gateway key can be limited to models");
+  const limits = setLimits(x.limits);
+  if (Object.keys(limits).length && x.kind !== "gateway") throw new HttpError(400, "only a gateway key can have limits");
   const expires = checkExpiry(x.expiresDays);
   const list = load().credentials;
   if (list.filter((c) => c.user === x.user).length >= MAX_PER_USER) throw new HttpError(409, `at most ${MAX_PER_USER} tokens per user; revoke some first`);
@@ -175,7 +199,7 @@ export function createCredential(x: NewCredential): { token: string; credential:
   const secret = crypto.randomBytes(32).toString("base64url");
   const credential: Credential = {
     id, kind: x.kind, user: x.user, name, scopes, hash: digest(secret), created: nowS(), expires, last_used: null,
-    ...(x.models ? { models: x.models } : {}),
+    ...limits,
   };
   save([...list, credential]);
   return { token: `paddock_${id}_${secret}`, credential };
@@ -191,7 +215,7 @@ export function tokenInfo(c: Credential, names?: Map<string, string>) {
   return {
     id: c.id, kind: c.kind, name: c.name, scopes: c.scopes,
     created: iso(c.created), expires: iso(c.expires), last_used: iso(c.last_used), expired: isExpired(c),
-    ...(c.kind === "gateway" ? { models: c.models ?? null } : {}),
+    ...(c.kind === "gateway" ? limitsOf(c) : {}),
     ...(names ? { user: names.get(c.user) ?? null } : {}),
   };
 }

@@ -4,7 +4,7 @@ import { useState, type FormEvent } from "react";
 import { api } from "@/lib/format";
 import { usePaddock } from "./PaddockProvider";
 
-type Section = "hosts" | "users" | "tokens" | "rules" | "channels" | "clients" | "dismissals" | "aliases" | "config";
+type Section = "hosts" | "users" | "tokens" | "rules" | "channels" | "clients" | "dismissals" | "aliases" | "routing" | "config";
 type Action = "add" | "replace" | "skip";
 
 const SECTIONS: { id: Section; label: string }[] = [
@@ -16,6 +16,7 @@ const SECTIONS: { id: Section; label: string }[] = [
   { id: "clients", label: "Client names" },
   { id: "dismissals", label: "Security dismissals" },
   { id: "aliases", label: "Gateway aliases" },
+  { id: "routing", label: "Gateway host groups and rules" },
   // the dashboard never writes config.yaml: the preview only says whether it differs
   { id: "config", label: "config.yaml (compare only)" },
 ];
