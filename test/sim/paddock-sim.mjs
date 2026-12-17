@@ -702,7 +702,10 @@ async function v1Answer(h, req, res, kind) {
   res.on("close", () => (closed = true));
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   const object = kind === "chat" ? "chat.completion.chunk" : "text_completion";
-  const send = (choices) => !closed && res.write(`data: ${JSON.stringify({ ...head, object, choices })}\n\n`);
+  // as Ollama does: /v1/completions then has zeros in every chunk, and the counts come in a last one without choices
+  const withUsage = body.stream_options?.include_usage === true;
+  const zeros = withUsage && kind !== "chat" ? { usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } } : {};
+  const send = (choices, extra = zeros) => !closed && res.write(`data: ${JSON.stringify({ ...head, object, choices, ...extra })}\n\n`);
   for (const [i, word] of words.entries()) {
     if (closed) return void h.answersStopped++;
     if (i === 3 && h.scenario.v1 === "cut") return void res.destroy();
@@ -710,6 +713,7 @@ async function v1Answer(h, req, res, kind) {
     await sleep(h.tokenMs);
   }
   send([choice("", "stop", true)]);
+  if (withUsage) send([], { usage });
   if (!closed) res.end("data: [DONE]\n\n");
 }
 

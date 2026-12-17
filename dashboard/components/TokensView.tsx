@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ago, api, untilText, copyText } from "@/lib/format";
+import type { Alias, FleetModel } from "@/lib/types";
 import { usePaddock } from "./PaddockProvider";
 import { Drawer } from "./ui";
 
@@ -14,6 +15,8 @@ interface Token {
   expires: string | null;
   last_used: string | null;
   expired: boolean;
+  /** gateway keys: the models and aliases it may use, null for all */
+  models?: string[] | null;
   /** only when an admin lists everyone's */
   user?: string | null;
 }
@@ -157,7 +160,7 @@ export function TokensView() {
                   <tr key={t.id}>
                     <td><b>{t.name}</b> <span className="faint mono" title="Token id">{t.id.slice(0, 8)}</span></td>
                     {all && <td>{t.user ?? "–"}</td>}
-                    <td><span className="chip" title={t.scopes.join(", ")}>{accessLabel(t)}</span></td>
+                    <td><span className="chip" title={t.scopes.join(", ")}>{accessLabel(t)}</span>{t.models && <div className="hint mono">{t.models.join(", ")}</div>}</td>
                     <td>{ago(t.created)}</td>
                     <td>{t.last_used ? ago(t.last_used) : <span className="faint">never</span>}</td>
                     <td>
@@ -199,6 +202,17 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
   const [days, setDays] = useState("90");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // a gateway key's models: null for all
+  const [models, setModels] = useState<string[] | null>(null);
+  const [choices, setChoices] = useState<string[] | null>(null);
+  const limited = access === "gateway" && models !== null;
+
+  useEffect(() => {
+    if (!limited || choices) return;
+    Promise.all([api<{ aliases: Alias[] }>("/api/gateway/aliases"), api<{ models: FleetModel[] }>("/api/gateway/models")])
+      .then(([a, m]) => setChoices([...a.aliases.map((x) => x.name), ...m.models.map((x) => x.id)]))
+      .catch((e) => setError((e as Error).message));
+  }, [limited, choices]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -207,7 +221,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
     try {
       const r = await api<{ name: string; token: string }>("/api/tokens", {
         method: "POST",
-        body: { name: name.trim(), kind: ACCESS_KIND[access], scopes: ACCESS_SCOPES[access], expires_days: days ? Number(days) : null },
+        body: { name: name.trim(), kind: ACCESS_KIND[access], scopes: ACCESS_SCOPES[access], expires_days: days ? Number(days) : null, ...(limited ? { models } : {}) },
       });
       onCreated(r.name, r.token, access === "gateway");
     } catch (err) {
@@ -238,6 +252,29 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
           </select>
           <div className="hint">{ACCESS_HELP[access]}</div>
         </label>
+        {access === "gateway" && (
+          <label className="field">
+            <span>Models</span>
+            <select value={limited ? "some" : "all"} onChange={(e) => setModels(e.target.value === "all" ? null : [])}>
+              <option value="all">Every model</option>
+              <option value="some">Only the ones I pick</option>
+            </select>
+          </label>
+        )}
+        {limited && (
+          <fieldset className="field" style={{ border: 0, padding: 0, margin: "0 0 14px" }}>
+            <legend className="hint">An alias keeps working when you change the model behind it.</legend>
+            {choices === null ? <div className="hint">Loading…</div>
+              : choices.length === 0 ? <div className="hint">No reachable host has a model.</div>
+              : choices.map((m) => (
+                <label key={m} className="row" style={{ gap: 8 }}>
+                  <input type="checkbox" checked={models.includes(m)}
+                    onChange={(e) => setModels(e.target.checked ? [...models, m] : models.filter((x) => x !== m))} />
+                  <span className="mono">{m}</span>
+                </label>
+              ))}
+          </fieldset>
+        )}
         <label className="field">
           <span>Expires</span>
           <select value={days} onChange={(e) => setDays(e.target.value)}>
@@ -253,7 +290,7 @@ function NewToken({ admin, onClose, onCreated }: { admin: boolean; onClose: () =
         </div>
         <div className="row" style={{ marginTop: 20 }}>
           <span className="grow" />
-          <button type="submit" className="btn primary" disabled={busy || !name.trim()}>{busy ? "Creating…" : "Create token"}</button>
+          <button type="submit" className="btn primary" disabled={busy || !name.trim() || (limited && !models.length)}>{busy ? "Creating…" : "Create token"}</button>
         </div>
       </form>
     </Drawer>

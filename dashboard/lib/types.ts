@@ -1082,4 +1082,26 @@ export interface GatewayRequest {
   /** until the answer began; null when none did */
   first_ms: number | null;
   duration_ms: number;
+  /** the gateway key it came with, and its name then; null with the login off */
+  key_id: string | null;
+  key_name: string | null;
+  /** as Ollama counted them; null when the answer didn't finish or didn't say */
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+}
+
+/** What one gateway key did over a range. */
+export interface GatewayUsage {
+  /** null: requests without a key, from when the login was off or before keys were logged */
+  key_id: string | null;
+  key_name: string | null;
+  /** the key was revoked, or removed with its user */
+  revoked: boolean;
+  requests: number;
+  /** failed or cut off mid-answer */
+  errors: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  /** when its latest request arrived, unix seconds */
+  last: number;
 }

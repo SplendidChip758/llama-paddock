@@ -59,8 +59,8 @@ sensor:
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/api/tokens` | `{tokens}`: your own, each `{id, kind, name, scopes, created, expires, last_used, expired}`. Admins can add `?all=1` for every user's, with `user` |
-| POST | `/api/tokens` | `{name, kind, scopes, expires_days}` → the token's fields plus `token` (201), the only time it is returned. `kind` is `api` (the default) or `gateway`. `scopes` defaults to `["api:read"]`, or `["gateway:invoke"]` for a gateway key; `expires_days` is 1–3650, or `null`/omitted for never. 403 for a scope your role can't grant; 409 past 50 tokens |
+| GET | `/api/tokens` | `{tokens}`: your own, each `{id, kind, name, scopes, created, expires, last_used, expired}`, and `models` for a gateway key. Admins can add `?all=1` for every user's, with `user` |
+| POST | `/api/tokens` | `{name, kind, scopes, expires_days, models}` → the token's fields plus `token` (201), the only time it is returned. `kind` is `api` (the default) or `gateway`. `scopes` defaults to `["api:read"]`, or `["gateway:invoke"]` for a gateway key; `expires_days` is 1–3650, or `null`/omitted for never; `models` limits a gateway key to a list of up to 100 models and aliases, `null`/omitted for all. 403 for a scope your role can't grant; 409 past 50 tokens |
 | DELETE | `/api/tokens/{id}` | Revokes your own token, or anyone's as an admin; 404 otherwise |
 
 `kind` is `api` or `gateway`. A gateway key has the one scope `gateway:invoke`: it calls the [gateway](gateway.md) at `/v1` and nothing else, and only admins can create one. API tokens can't call `/v1`. The wall display's links ([#11](https://github.com/SplendidChip758/llama-paddock/issues/11), scope `display:read`) will be another kind, revoked and listed the same way.
@@ -77,14 +77,15 @@ The OpenAI-compatible `/v1` endpoints are described on their own page: [Gateway]
 | POST | `/v1/completions` | The same |
 | POST | `/v1/embeddings` | The same |
 
-The gateway's aliases, model list and request log, for the **Gateway** page. Sessions and API tokens only; gateway keys get 403.
+The gateway's aliases, model list, usage and request log, for the **Gateway** page. Sessions and API tokens only; gateway keys get 403.
 
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `/api/gateway/aliases` | `{aliases}`, each `{name, model}` |
 | PUT | `/api/gateway/aliases` | `{aliases}` replaces the list (admins). 400 with the reason for a bad name or model, a duplicate name (whatever the case) or more than 200. Logged as `gateway.aliases` |
 | GET | `/api/gateway/models` | `{models}`: each model on a reachable host, `{id, created, hosts}`, with `hosts` as `{id, name, loaded}` |
-| GET | `/api/gateway/requests` | The [request log](gateway.md#request-log), newest first: `{requests, next}`. `?limit=` 1 to 500 (default 50), `?before=<id>` for older ones; `next` is the id to pass, or null at the end. Each is `{id, t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms}`: `outcome` is `ok`, `failed`, `interrupted` (cut off mid-answer) or `cancelled` (the app hung up), `candidates` is how many hosts had the model, and `attempts` lists the hosts tried as `{host, name, reason, error}`, with `reason` as `loaded`, `fits`, `loaded-busy` or `not-loaded` |
+| GET | `/api/gateway/requests` | The [request log](gateway.md#request-log), newest first: `{requests, next}`. `?limit=` 1 to 500 (default 50), `?before=<id>` for older ones, `?key=<key id>` for one key's; `next` is the id to pass, or null at the end. Each is `{id, t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms, key_id, key_name, prompt_tokens, completion_tokens}`: `outcome` is `ok`, `failed`, `interrupted` (cut off mid-answer) or `cancelled` (the app hung up), `candidates` is how many hosts had the model, and `attempts` lists the hosts tried as `{host, name, reason, error}`, with `reason` as `loaded`, `fits`, `loaded-busy` or `not-loaded`. The key is null with the login off, and the tokens are null when Ollama gave no count |
+| GET | `/api/gateway/usage` | [Usage by key](gateway.md#usage-by-key): `?range=` `24h` (default), `7d` or `30d` → `{range, keys}`, the busiest first, each `{key_id, key_name, revoked, requests, errors, prompt_tokens, completion_tokens, last}`. `key_id` is null for requests without a key |
 
 ## Users
 

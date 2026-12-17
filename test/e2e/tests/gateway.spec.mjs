@@ -55,6 +55,13 @@ test("the Gateway page lists a request with the host it went to", async ({ page,
     const row = log.getByRole("row").filter({ hasText: "llama3.2:3b" }).first();
     await expect(row).toContainText("model loaded");
     await expect(row.locator(".chip.ok")).toHaveText("200");
+    await expect(row).toContainText("e2e-gateway-log");
+
+    // and the key's usage, which leads to its requests
+    const usage = page.locator(".card").filter({ has: page.getByRole("heading", { name: "Usage by key" }) });
+    await usage.getByRole("row").filter({ hasText: "e2e-gateway-log" }).getByRole("button", { name: "Show requests" }).click();
+    await expect(log.getByRole("button", { name: /Only e2e-gateway-log/ })).toBeVisible();
+    await expect(log.getByRole("row")).toHaveCount(2);
   } finally {
     await request.delete(`/api/tokens/${id}`);
   }

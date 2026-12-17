@@ -2,17 +2,24 @@
 
 The dashboard serves an OpenAI-compatible API at `/v1`. Apps that talk to OpenAI, such as Open WebUI, Continue, LangChain or the OpenAI client libraries, can use your whole fleet through one URL and one key. The dashboard sends each request to an Ollama host that has the model, and passes the answer back as it arrives.
 
-The gateway is new and still growing: routing rules and per-key usage follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
+The gateway is new and still growing: host groups, routing rules and per-key limits follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
 
 ## Getting a key
 
 The gateway takes gateway keys only. A browser session or an API token can't call it, and a gateway key can't call the dashboard's own API.
 
 1. Open **API tokens** from the account menu and click **New token**.
-2. Name it after the app, choose **Gateway (/v1)** under **Access**, pick an expiry and click **Create token**.
+2. Name it after the app, choose **Gateway (/v1)** under **Access**, pick an expiry and click **Create token**. To limit the key to some models, choose them under **Models**.
 3. Copy the key. It's shown once, with the base URL to give the app.
 
 Only admins can create gateway keys for now: running a model changes what is loaded on a host. Gateway keys are listed, expire and are revoked like [API tokens](api.md#api-tokens), and they're removed with their user.
+
+### Limiting a key to models
+
+A key can use every model unless you pick some when you create it. `/v1/models` then lists only those, and a request for another gets 403. The choice can't be changed later: create a new key and revoke the old one.
+
+- Pick an **alias** to let the app use whatever the alias stands for, also after you point it at another model. The model's own name doesn't work with that key, unless you pick it too.
+- Pick a **model** to let the app use it by its name or through any alias of it.
 
 With the login off (`PADDOCK_AUTH=off`), there are no keys and the gateway is open to anyone who can reach the dashboard, like the rest of it.
 
@@ -53,13 +60,13 @@ The **Gateway** page also shows the base URL, and every model in the fleet with 
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/v1/models` | Every model installed on a reachable host, each listed once, and the aliases for them |
+| GET | `/v1/models` | Every model installed on a reachable host, each listed once, and the aliases for them. A [limited key](#limiting-a-key-to-models) sees only its own |
 | GET | `/v1/models/{model}` | One model or alias, if a reachable host has the model |
 | POST | `/v1/chat/completions` | Chat, streamed with `"stream": true` |
 | POST | `/v1/completions` | Text completion |
 | POST | `/v1/embeddings` | Embeddings |
 
-The request goes to Ollama's own [OpenAI-compatible endpoint](https://github.com/ollama/ollama/blob/main/docs/openai.md) on the chosen host, as the app sent it. Whatever Ollama supports there, such as tools, JSON output or images, works through the gateway, and what it doesn't support doesn't. Streamed answers are passed on chunk by chunk as server-sent events. When the app closes the connection, the dashboard stops the request on the host.
+The request goes to Ollama's own [OpenAI-compatible endpoint](https://github.com/ollama/ollama/blob/main/docs/openai.md) on the chosen host, as the app sent it, except that an alias is replaced by its model and a streamed request also asks for its [token counts](#usage-by-key). Whatever Ollama supports there, such as tools, JSON output or images, works through the gateway, and what it doesn't support doesn't. Streamed answers are passed on chunk by chunk as server-sent events. When the app closes the connection, the dashboard stops the request on the host.
 
 Each answer has an `X-Paddock-Host` header with the ID of the host that answered.
 
@@ -90,9 +97,15 @@ The host goes to the back of the line for that model for 30 seconds, or until it
 
 Once the first part of an answer has been passed on, the request stays with its host. If that host fails then, the connection to the app is cut, so the app sees an incomplete answer rather than a second one mixed in. Errors in the request itself, such as a 400, aren't retried, and neither is a request that timed out, since the host may still be working on it.
 
+## Usage by key
+
+The **Gateway** page adds up each key's requests, errors, prompt tokens and answer tokens over the last 24 hours, 7 days or 30 days, so give each app a key of its own. Viewers see it too, with the keys' names. The numbers come from the [request log](#request-log), so they go back no further than it does, and a revoked key stays listed until its requests are deleted.
+
+Tokens are counted by Ollama. An answer that was cut off or stopped early has no count, so its tokens are missing from the totals. For streamed answers the gateway asks Ollama for the count (`stream_options.include_usage`) and leaves it out of the answer unless the app asked for it too.
+
 ## Request log
 
-The **Gateway** page lists the latest requests: the model, each host it was sent to and why, what went wrong there, the result and the time taken. It's also at [`/api/gateway/requests`](api.md#gateway). Prompts, answers and keys aren't kept. Requests are deleted after [`history_retention_days`](configuration.md). Requests refused before a host is looked for, such as one with a bad key or an invalid body, aren't listed.
+The **Gateway** page lists the latest requests: the key, the model, each host it was sent to and why, what went wrong there, the result, the tokens and the time taken. **Show requests** next to a key lists only its requests. It's also at [`/api/gateway/requests`](api.md#gateway). Prompts and answers aren't kept, and of a key only its name and ID. Requests are deleted after [`history_retention_days`](configuration.md). Requests refused before a host is looked for, such as one with a bad key or an invalid body, aren't listed.
 
 ## Errors
 
@@ -106,7 +119,7 @@ Errors use OpenAI's shape, which client libraries show as the message:
 |---|---|
 | 400 | The body isn't a JSON object, or has no `model` |
 | 401 | No key, or an unknown, revoked or expired one (`code: "bad_token"` or `"missing_key"`) |
-| 403 | The key isn't a gateway key, or a browser sent the request from another site |
+| 403 | The key isn't a gateway key, it's limited to other models (`code: "model_not_allowed"`), or a browser sent the request from another site |
 | 404 | No reachable host has the model (`code: "model_not_found"`) |
 | 413 | The body is over 32 MB |
 | 415 | The body isn't sent as `application/json` |
