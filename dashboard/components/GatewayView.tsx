@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, copyText, fmtMs } from "@/lib/format";
-import type { Alias, FleetModel, GatewayReason, GatewayRequest } from "@/lib/types";
+import { api, copyText, fmtMs, fmtNum } from "@/lib/format";
+import type { Alias, FleetModel, GatewayReason, GatewayRequest, GatewayUsage } from "@/lib/types";
 import { whenText } from "./AlertBits";
 import { usePaddock } from "./PaddockProvider";
 
@@ -31,6 +31,8 @@ export function GatewayView() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [baseUrl, setBaseUrl] = useState("/v1");
+  /** the key whose requests the log shows; null for all */
+  const [keyShown, setKeyShown] = useState<KeyRef | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -203,7 +205,8 @@ export function GatewayView() {
         )}
       </div>
 
-      <RequestLog />
+      <Usage onPick={setKeyShown} />
+      <RequestLog only={keyShown} onClear={() => setKeyShown(null)} />
     </>
   );
 }
@@ -223,10 +226,89 @@ const result = (r: GatewayRequest) =>
     : r.outcome === "interrupted" ? { text: "cut off", cls: "bad" }
     : { text: String(r.status), cls: r.outcome === "ok" ? "ok" : "bad" };
 
-/** Where each request went and why, newest first. */
-function RequestLog() {
+interface KeyRef {
+  id: string;
+  name: string;
+}
+
+const USAGE_RANGES = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days" };
+
+/** Requests and tokens per gateway key. */
+function Usage({ onPick }: { onPick: (key: KeyRef) => void }) {
+  const [range, setRange] = useState<keyof typeof USAGE_RANGES>("24h");
+  const [keys, setKeys] = useState<GatewayUsage[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let stale = false;
+    const load = async () => {
+      try {
+        const r = await api<{ keys: GatewayUsage[] }>(`/api/gateway/usage?range=${range}`);
+        if (stale) return;
+        setKeys(r.keys);
+        setError(null);
+      } catch (e) {
+        if (!stale) setError((e as Error).message);
+      }
+    };
+    load();
+    const t = setInterval(load, REFRESH_MS);
+    return () => {
+      stale = true;
+      clearInterval(t);
+    };
+  }, [range]);
+
+  return (
+    <div className="card">
+      <div className="row" style={{ marginBottom: 12 }}>
+        <h3 className="grow" style={{ margin: 0 }}>Usage by key</h3>
+        <select aria-label="Usage range" style={{ width: "auto" }} value={range} onChange={(e) => setRange(e.target.value as keyof typeof USAGE_RANGES)}>
+          {Object.entries(USAGE_RANGES).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+        </select>
+      </div>
+      {error && <div className="notice bad">{error}</div>}
+      {keys === null ? (
+        <div className="empty">{error ? "Couldn't load the usage." : "Loading…"}</div>
+      ) : keys.length === 0 ? (
+        <div className="empty">No requests in this time.</div>
+      ) : (
+        <div className="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Key</th><th className="num">Requests</th><th className="num">Errors</th>
+                <th className="num">Prompt tokens</th><th className="num">Answer tokens</th><th>Last request</th><th />
+              </tr>
+            </thead>
+            <tbody>
+              {keys.map((k) => {
+                const { key_id: id, key_name: name } = k;
+                return (
+                  <tr key={id ?? ""}>
+                    <td>{name === null ? <span className="faint">no key</span> : <b>{name}</b>}{k.revoked && <> <span className="chip">revoked</span></>}</td>
+                    <td className="num">{fmtNum(k.requests)}</td>
+                    <td className={`num ${k.errors ? "bad-text" : ""}`}>{k.errors ? fmtNum(k.errors) : "–"}</td>
+                    <td className="num">{fmtNum(k.prompt_tokens)}</td>
+                    <td className="num">{fmtNum(k.completion_tokens)}</td>
+                    <td className="mono">{whenText(k.last)}</td>
+                    <td><div className="actions">{id && name && <button className="btn sm" onClick={() => onPick({ id, name })}>Show requests</button>}</div></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Where each request went and why, newest first; `only` shows one key's. */
+function RequestLog({ only, onClear }: { only: KeyRef | null; onClear: () => void }) {
   const [rows, setRows] = useState<GatewayRequest[] | null>(null);
   const [limit, setLimit] = useState(PAGE);
+  const keyId = only?.id;
   const [more, setMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -234,7 +316,7 @@ function RequestLog() {
     let stale = false;
     const load = async () => {
       try {
-        const r = await api<{ requests: GatewayRequest[]; next: number | null }>(`/api/gateway/requests?limit=${limit}`);
+        const r = await api<{ requests: GatewayRequest[]; next: number | null }>(`/api/gateway/requests?limit=${limit}${keyId ? `&key=${encodeURIComponent(keyId)}` : ""}`);
         if (stale) return;
         setRows(r.requests);
         setMore(r.next !== null);
@@ -249,11 +331,14 @@ function RequestLog() {
       stale = true;
       clearInterval(t);
     };
-  }, [limit]);
+  }, [limit, keyId]);
 
   return (
     <div className="card">
-      <h3 style={{ marginTop: 0 }}>Requests</h3>
+      <div className="row">
+        <h3 className="grow" style={{ margin: 0 }}>Requests</h3>
+        {only && <button className="btn sm" onClick={onClear}>Only {only.name} ✕</button>}
+      </div>
       <div className="hint" style={{ marginBottom: 12 }}>
         Which host got each request, and why. Prompts and answers aren&apos;t kept.
       </div>
@@ -266,7 +351,7 @@ function RequestLog() {
         <div className="tablewrap">
           <table>
             <thead>
-              <tr><th>Time</th><th>Model</th><th>Host</th><th>Result</th><th className="num">First response</th><th className="num">Total</th></tr>
+              <tr><th>Time</th><th>Key</th><th>Model</th><th>Host</th><th>Result</th><th className="num">Tokens</th><th className="num">First response</th><th className="num">Total</th></tr>
             </thead>
             <tbody>
               {rows.map((r) => {
@@ -274,9 +359,10 @@ function RequestLog() {
                 return (
                   <tr key={r.id}>
                     <td className="mono" title={new Date(r.t * 1000).toLocaleString()}>{whenText(r.t)}</td>
+                    <td>{r.key_name ?? <span className="faint">–</span>}</td>
                     <td className="mono" title={r.path}>{r.asked === r.model ? r.model : `${r.asked} → ${r.model}`}</td>
                     <td>
-                      {r.attempts.length === 0 ? <span className="faint">no host has it</span> : r.attempts.map((a, i) => (
+                      {r.attempts.length === 0 ? <span className="faint">{r.status === 403 ? "this key can't use it" : "no host has it"}</span> : r.attempts.map((a, i) => (
                         <div key={i}>
                           {a.name} <span className="faint">{REASONS[a.reason]}{i === 0 && r.candidates > 1 ? `, 1 of ${r.candidates} hosts` : ""}</span>
                           {a.error && <span className="bad-text"> · {a.error}</span>}
@@ -284,6 +370,9 @@ function RequestLog() {
                       ))}
                     </td>
                     <td><span className={`chip ${res.cls}`}>{res.text}</span></td>
+                    <td className="num" title={r.prompt_tokens === null ? undefined : `${fmtNum(r.prompt_tokens)} in the prompt, ${fmtNum(r.completion_tokens ?? 0)} in the answer`}>
+                      {r.prompt_tokens === null ? "–" : fmtNum(r.prompt_tokens + (r.completion_tokens ?? 0))}
+                    </td>
                     <td className="num">{r.first_ms === null ? "–" : fmtMs(r.first_ms)}</td>
                     <td className="num">{fmtMs(r.duration_ms)}</td>
                   </tr>

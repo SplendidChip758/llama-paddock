@@ -1,4 +1,6 @@
 import "server-only";
+import { authEnabled, bearerToken } from "./auth";
+import { findByToken, type Credential } from "./credentials";
 import { insertGatewayRequest } from "./db";
 import { HttpError } from "./http-error";
 import { getState, ollama, ollamaHeaders, paddock } from "./server";
@@ -111,16 +113,19 @@ export async function fleetModels(): Promise<FleetModel[]> {
 
 /**
  * What /v1/models lists: every model in the fleet once, then each alias whose model is in it. An alias
- * whose model is on no reachable host is left out, as the model would be.
+ * whose model is on no reachable host is left out, as the model would be, and so is what the key can't use.
  */
-export async function catalog(): Promise<{ id: string; created: number }[]> {
+export async function catalog(req: Request): Promise<{ id: string; created: number }[]> {
+  const key = keyOf(req);
   const models = (await fleetModels()).map(({ id, created }) => ({ id, created }));
   const byId = new Map(models.map((m) => [m.id, m]));
-  const named = aliases().flatMap((a) => {
+  const all = aliases();
+  const byAlias = new Map(all.map((a) => [a.name, a.model]));
+  const named = all.flatMap((a) => {
     const target = byId.get(a.model);
     return target ? [{ id: a.name, created: target.created }] : [];
   });
-  return [...models, ...named];
+  return [...models.filter((m) => mayUse(key, null, m.id)), ...named.filter((n) => mayUse(key, n.id, byAlias.get(n.id)!))];
 }
 
 export const modelObject = (m: { id: string; created: number }) => ({ id: m.id, object: "model", created: m.created, owned_by: "llama-paddock" });
@@ -169,6 +174,44 @@ export function saveAliases(input: unknown): Alias[] {
 
 /** The alias a request names, if any. Names compare without regard to case, as they're checked for duplicates. */
 const findAlias = (name: string) => aliases().find((a) => a.name.toLowerCase() === name.toLowerCase());
+
+// ============================================================================ keys (#26)
+const MAX_KEY_MODELS = 100;
+
+/**
+ * The gateway key a request came with; null with the login off, when there are none. proxy.ts checked it
+ * already, but it may have been revoked since, and its limits must not fall away with it.
+ */
+function keyOf(req: Request): Credential | null {
+  if (!authEnabled()) return null;
+  const key = findByToken(bearerToken(req) ?? "");
+  if (!key) throw new GatewayError(401, "invalid token", "bad_token");
+  return key;
+}
+
+/**
+ * Whether a key may use a model, asked for by its name or by an alias. A key limited to an alias can use
+ * whatever the alias stands for, but only through it; one limited to a model can use any alias of it.
+ */
+function mayUse(key: Credential | null, alias: string | null, model: string): boolean {
+  if (!key?.models) return true;
+  return key.models.includes(fullName(model)) || (alias !== null && key.models.some((m) => m.toLowerCase() === alias.toLowerCase()));
+}
+
+const refuseModel = (asked: string) => new GatewayError(403, `this key can't use the model '${asked}'`, "model_not_allowed");
+
+/** The models a new key is limited to: aliases as they are, models with their tag, so the two can't be mixed up. null for all. */
+export function checkModels(input: unknown): string[] | null {
+  if (input === undefined || input === null) return null;
+  if (!Array.isArray(input) || !input.length || input.length > MAX_KEY_MODELS) {
+    throw new HttpError(400, `models: a list of 1 to ${MAX_KEY_MODELS} models or aliases, or null for all`);
+  }
+  return [...new Set(input.map((x) => {
+    const name = typeof x === "string" ? x.trim() : "";
+    if (!MODEL_NAME.test(name)) throw new HttpError(400, "models: each a model name such as qwen3:8b, or an alias");
+    return findAlias(name)?.name ?? fullName(name);
+  }))];
+}
 
 // ============================================================================ choosing a host (#24)
 /** A request goes to at most this many hosts, so one that fails everywhere doesn't work through the fleet. */
@@ -239,6 +282,56 @@ function occupy(id: string): () => void {
     released = true;
     counts.set(id, Math.max(0, inflight(id) - 1));
   };
+}
+
+// ============================================================================ counting tokens (#26)
+/** Enough of an answer's end to hold its usage, which Ollama writes last. */
+const TAIL = 4096;
+/** What Ollama puts in every chunk of a streamed /v1/completions answer when asked for usage; the count comes at the end. */
+const NO_USAGE = ',"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}';
+
+/**
+ * Reads Ollama's token counts from an answer as it passes. A streamed answer has them only when the
+ * request asks, so the gateway asks for every one (`hide`) and takes them out again when the app didn't.
+ * Text is handled as latin1, which maps every byte to a character and back. Quotes inside a model's
+ * answer are escaped in JSON, so the keys looked for here can't come from one.
+ */
+class UsageReader {
+  private tail = "";
+  private held = "";
+
+  constructor(private hide: boolean) {}
+
+  /** The part of the answer to pass on; empty when there is nothing to pass on yet. */
+  pass(chunk: Uint8Array): Uint8Array {
+    const text = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("latin1");
+    this.tail = (this.tail + text.slice(-TAIL)).slice(-TAIL);
+    if (!this.hide) return chunk;
+    const events = (this.held + text).split("\n\n");
+    this.held = events.pop()!;
+    const out = events.filter((e) => !(e.includes('"choices":[]') && e.includes('"usage":{'))).map((e) => `${e.replace(NO_USAGE, "")}\n\n`);
+    return Buffer.from(out.join(""), "latin1");
+  }
+
+  /** What is left when the answer ends without a blank line. */
+  rest(): Uint8Array {
+    const rest = Buffer.from(this.held, "latin1");
+    this.held = "";
+    return rest;
+  }
+
+  counts(): { prompt: number | null; completion: number | null } {
+    const at = this.tail.lastIndexOf('"usage":');
+    const usage = at < 0 ? "" : this.tail.slice(at);
+    const read = (name: string) => {
+      const m = new RegExp(`"${name}":\\s*(\\d+)`).exec(usage);
+      return m ? Number(m[1]) : null;
+    };
+    const prompt = read("prompt_tokens");
+    const completion = read("completion_tokens");
+    // all zeros: cut off before the count came
+    return prompt || completion ? { prompt, completion } : { prompt: null, completion: null };
+  }
 }
 
 // ============================================================================ request log (#24)
@@ -336,7 +429,7 @@ async function attempt(req: Request, st: HostState, path: string, text: string, 
 /**
  * Send a POST to /v1/<path> on a host that has the requested model, and hand back Ollama's answer as
  * it arrives. The body goes through as the client sent it, except that an alias is replaced by its
- * model, since Ollama doesn't know it. A host that fails before its answer begins is replaced by the
+ * model, since Ollama doesn't know it, and a streamed request asks for its token counts. A host that fails before its answer begins is replaced by the
  * next best one; after that a failure ends the answer, since the app already has part of it.
  * Closing the client's connection stops the request on the host.
  */
@@ -346,7 +439,13 @@ export async function forward(req: Request, path: string): Promise<Response> {
   if (!asked) throw new GatewayError(400, `"model" is required`);
   const alias = findAlias(asked);
   const model = alias?.model ?? asked;
-  const text = alias ? JSON.stringify({ ...body, model }) : sent;
+  const key = keyOf(req);
+  // ask for the token counts of a streamed answer; UsageReader takes them out again
+  const options = body.stream_options && typeof body.stream_options === "object" ? body.stream_options as Record<string, unknown> : {};
+  const addUsage = body.stream === true && options.include_usage !== true;
+  const text = alias || addUsage
+    ? JSON.stringify({ ...body, model: alias ? model : body.model, ...(addUsage ? { stream_options: { ...options, include_usage: true } } : {}) })
+    : sent;
 
   const started = Date.now();
   const tried = new Set<string>();
@@ -354,15 +453,23 @@ export async function forward(req: Request, path: string): Promise<Response> {
   let candidates = 0;
   let firstMs: number | null = null;
   let logged = false;
+  let usage: UsageReader | null = null;
   const log = (status: number, outcome: GatewayOutcome) => {
     if (logged) return;
     logged = true;
+    const tokens = usage?.counts();
     logRequest({
       // names come from the app: cut, so a bad one can't fill the database
       t: started / 1000, path: `/v1/${path}`, asked: asked.slice(0, 200), model: fullName(model).slice(0, 200), status, outcome, candidates, attempts,
       first_ms: firstMs, duration_ms: Date.now() - started,
+      key_id: key?.id ?? null, key_name: key?.name ?? null, prompt_tokens: tokens?.prompt ?? null, completion_tokens: tokens?.completion ?? null,
     });
   };
+
+  if (!mayUse(key, alias?.name ?? null, model)) {
+    log(403, "failed");
+    throw refuseModel(asked);
+  }
 
   let last: GatewayError | null = null;
   for (;;) {
@@ -386,7 +493,7 @@ export async function forward(req: Request, path: string): Promise<Response> {
     const entry: GatewayAttempt = { host: id, name, reason, error: null };
     attempts.push(entry);
     const failed = gw().failed;
-    const key = failKey(id, fullName(model));
+    const failedKey = failKey(id, fullName(model));
 
     let answer: Answer;
     try {
@@ -398,7 +505,7 @@ export async function forward(req: Request, path: string): Promise<Response> {
         throw e;
       }
       entry.error = e.why;
-      failed.set(key, Date.now());
+      failed.set(failedKey, Date.now());
       if (others && e.retry) {
         last = e.answer;
         continue;
@@ -410,7 +517,7 @@ export async function forward(req: Request, path: string): Promise<Response> {
     const { up, reader, first } = answer;
     if (retryable(up.status)) {
       entry.error = `answered ${up.status}`;
-      failed.set(key, Date.now());
+      failed.set(failedKey, Date.now());
       // 401/403 come from a proxy in front of Ollama: the client's key was fine, the host's wasn't
       const denied = up.status === 401 || up.status === 403;
       if (others || denied) {
@@ -421,7 +528,7 @@ export async function forward(req: Request, path: string): Promise<Response> {
         log(502, "failed");
         throw last;
       }
-    } else failed.delete(key);
+    } else failed.delete(failedKey);
     firstMs = Date.now() - started;
 
     // which host answered, and with which model when the app named an alias
@@ -439,20 +546,23 @@ export async function forward(req: Request, path: string): Promise<Response> {
       finish(complete);
       return new Response(null, { status: up.status, headers });
     }
+    const counter = usage = new UsageReader(addUsage && /^text\/event-stream/i.test(up.headers.get("content-type") ?? ""));
     let pending: Uint8Array | null = first;
     const stream = new ReadableStream<Uint8Array>({
       async pull(c) {
-        if (pending) {
-          c.enqueue(pending);
-          pending = null;
-          return;
-        }
         try {
-          const { value, done } = await reader.read();
-          if (done) {
-            finish(complete);
-            c.close();
-          } else c.enqueue(value);
+          // until there is something to pass on: a chunk can be all usage, or half an event
+          for (;;) {
+            const { value, done } = pending ? { value: pending, done: false } : await reader.read();
+            pending = null;
+            const out = done ? counter.rest() : counter.pass(value!);
+            if (out.length) c.enqueue(out);
+            if (done) {
+              finish(complete);
+              c.close();
+            }
+            if (done || out.length) return;
+          }
         } catch (e) {
           const gone = req.signal.aborted;
           if (!gone) entry.error = "cut off mid-answer";
@@ -470,9 +580,10 @@ export async function forward(req: Request, path: string): Promise<Response> {
 }
 
 /** GET /v1/models/<model>: the model, or an alias, if a reachable host has the model. */
-export async function oneModel(model: string) {
+export async function oneModel(req: Request, model: string) {
   const alias = findAlias(model);
   const name = alias?.model ?? fullName(model);
+  if (!mayUse(keyOf(req), alias?.name ?? null, name)) throw refuseModel(model);
   const found = (await fleetModels()).find((m) => m.id === name);
   if (!found) throw new GatewayError(404, `The model '${model}' does not exist on any reachable host`, "model_not_found");
   return modelObject({ id: alias?.name ?? found.id, created: found.created });

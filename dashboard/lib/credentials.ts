@@ -66,6 +66,8 @@ export interface Credential {
   created: number;
   expires: number | null;
   last_used: number | null;
+  /** Gateway keys: the models (with their tag) and aliases it may use; missing for all. See checkModels() in lib/gateway.ts. */
+  models?: string[];
 }
 
 interface CredentialsFile {
@@ -135,6 +137,8 @@ export interface NewCredential {
   scopes: unknown;
   /** Days until it expires; null for never. */
   expiresDays: unknown;
+  /** Gateway keys only, already checked; null for every model. */
+  models?: string[] | null;
 }
 
 function checkScopes(kind: CredentialKind, role: Role, scopes: unknown): Scope[] {
@@ -160,6 +164,7 @@ export function createCredential(x: NewCredential): { token: string; credential:
   const name = String(x.name ?? "").trim();
   if (!name || name.length > MAX_NAME) throw new HttpError(400, `name: 1 to ${MAX_NAME} characters`);
   const scopes = checkScopes(x.kind, x.role, x.scopes);
+  if (x.models && x.kind !== "gateway") throw new HttpError(400, "models: only a gateway key can be limited to models");
   const expires = checkExpiry(x.expiresDays);
   const list = load().credentials;
   if (list.filter((c) => c.user === x.user).length >= MAX_PER_USER) throw new HttpError(409, `at most ${MAX_PER_USER} tokens per user; revoke some first`);
@@ -170,6 +175,7 @@ export function createCredential(x: NewCredential): { token: string; credential:
   const secret = crypto.randomBytes(32).toString("base64url");
   const credential: Credential = {
     id, kind: x.kind, user: x.user, name, scopes, hash: digest(secret), created: nowS(), expires, last_used: null,
+    ...(x.models ? { models: x.models } : {}),
   };
   save([...list, credential]);
   return { token: `paddock_${id}_${secret}`, credential };
@@ -185,6 +191,7 @@ export function tokenInfo(c: Credential, names?: Map<string, string>) {
   return {
     id: c.id, kind: c.kind, name: c.name, scopes: c.scopes,
     created: iso(c.created), expires: iso(c.expires), last_used: iso(c.last_used), expired: isExpired(c),
+    ...(c.kind === "gateway" ? { models: c.models ?? null } : {}),
     ...(names ? { user: names.get(c.user) ?? null } : {}),
   };
 }

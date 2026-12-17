@@ -5,7 +5,7 @@ import fs from "node:fs";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { dataDir, dataFile } from "./store";
 import type {
-  AgentRequest, AlertKind, FitMeasurement, AlertSilence, AuditEntry, AlertTransition, BenchConditions, BenchRun, BenchSpec, GatewayAttempt, GatewayRequest, HistoryPoint, HostEvent, JobInfo, JobState,
+  AgentRequest, AlertKind, FitMeasurement, AlertSilence, AuditEntry, AlertTransition, BenchConditions, BenchRun, BenchSpec, GatewayAttempt, GatewayRequest, GatewayUsage, HistoryPoint, HostEvent, JobInfo, JobState,
   RequestCount,
 } from "./types";
 
@@ -122,6 +122,13 @@ const MIGRATIONS: string[] = [
     first_ms REAL, duration_ms REAL NOT NULL
   );
   CREATE INDEX gateway_requests_t ON gateway_requests (t);
+  `,
+  `
+  -- key_id, key_name: the gateway key a request came with, null with the login off. Tokens are Ollama's counts, null when unknown.
+  ALTER TABLE gateway_requests ADD COLUMN key_id TEXT;
+  ALTER TABLE gateway_requests ADD COLUMN key_name TEXT;
+  ALTER TABLE gateway_requests ADD COLUMN prompt_tokens INTEGER;
+  ALTER TABLE gateway_requests ADD COLUMN completion_tokens INTEGER;
   `,
 ];
 
@@ -728,16 +735,26 @@ export function modelSizes(digest: string): FitMeasurement[] {
 
 // ============================================================================ gateway request log
 export function insertGatewayRequest(r: Omit<GatewayRequest, "id">) {
-  db().prepare(`INSERT INTO gateway_requests (t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(r.t, r.path, r.asked, r.model, r.status, r.outcome, r.candidates, JSON.stringify(r.attempts), r.first_ms, r.duration_ms);
+  db().prepare(`INSERT INTO gateway_requests
+    (t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms, key_id, key_name, prompt_tokens, completion_tokens)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(r.t, r.path, r.asked, r.model, r.status, r.outcome, r.candidates, JSON.stringify(r.attempts), r.first_ms, r.duration_ms,
+      r.key_id, r.key_name, r.prompt_tokens, r.completion_tokens);
 }
 
-/** Newest first; `before` is the id to continue from. */
-export function listGatewayRequests(limit: number, before?: number): GatewayRequest[] {
-  const rows = db().prepare("SELECT * FROM gateway_requests WHERE id < ? ORDER BY id DESC LIMIT ?")
-    .all(before ?? Number.MAX_SAFE_INTEGER, limit) as unknown as (Omit<GatewayRequest, "attempts"> & { attempts: string })[];
+/** Newest first; `before` is the id to continue from, `key` a gateway key's id. */
+export function listGatewayRequests(limit: number, before?: number, key?: string): GatewayRequest[] {
+  const rows = db().prepare(`SELECT * FROM gateway_requests WHERE id < ? ${key ? "AND key_id = ?" : ""} ORDER BY id DESC LIMIT ?`)
+    .all(before ?? Number.MAX_SAFE_INTEGER, ...(key ? [key] : []), limit) as unknown as (Omit<GatewayRequest, "attempts"> & { attempts: string })[];
   return rows.map((r) => ({ ...r, attempts: JSON.parse(r.attempts) as GatewayAttempt[] }));
+}
+
+/** Requests and tokens per gateway key since a time, the busiest first. The name is the latest one logged. */
+export function gatewayUsage(since: number): Omit<GatewayUsage, "revoked">[] {
+  // with max(), SQLite takes the other plain columns from the row that has it
+  return db().prepare(`SELECT key_id, key_name, count(*) AS requests, sum(outcome IN ('failed', 'interrupted')) AS errors,
+      coalesce(sum(prompt_tokens), 0) AS prompt_tokens, coalesce(sum(completion_tokens), 0) AS completion_tokens, max(t) AS last
+    FROM gateway_requests WHERE t >= ? GROUP BY key_id ORDER BY requests DESC, last DESC`).all(since) as unknown as Omit<GatewayUsage, "revoked">[];
 }
 
 // ============================================================================ audit log

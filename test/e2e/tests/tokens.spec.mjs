@@ -35,3 +35,23 @@ test("an admin creates a gateway key that apps can use on /v1", async ({ page, r
   await expect(row).toHaveCount(0);
   expect((await request.get("/v1/models", { headers: { Authorization: `Bearer ${token}` } })).status()).toBe(401);
 });
+
+test("a gateway key can be limited to picked models", async ({ page, request }) => {
+  await page.goto("/tokens");
+  await page.getByRole("button", { name: "New token" }).click();
+  await page.getByLabel("Name").fill("e2e-limited");
+  await page.getByLabel("Access").selectOption({ label: "Gateway (/v1)" });
+  await page.getByLabel("Models").selectOption({ label: "Only the ones I pick" });
+  await expect(page.getByRole("button", { name: "Create token" })).toBeDisabled();
+  await page.getByRole("checkbox", { name: "llama3.2:3b" }).check();
+  await page.getByRole("button", { name: "Create token" }).click();
+  const token = (await page.locator(".notice.ok .mono").first().textContent()).trim();
+  const row = page.getByRole("row").filter({ hasText: "e2e-limited" });
+  await expect(row).toContainText("llama3.2:3b");
+  const list = await (await request.get("/v1/models", { headers: { Authorization: `Bearer ${token}` } })).json();
+  expect(list.data.map((m) => m.id)).toEqual(["llama3.2:3b"]);
+
+  page.once("dialog", (d) => d.accept());
+  await row.getByRole("button", { name: "Revoke" }).click();
+  await expect(row).toHaveCount(0);
+});

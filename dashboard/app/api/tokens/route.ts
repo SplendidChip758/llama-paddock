@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { requireSession, usernamesById } from "@/lib/auth";
 import { createCredential, listCredentials, tokenInfo, type Credential } from "@/lib/credentials";
 import { audit } from "@/lib/audit";
+import { checkModels } from "@/lib/gateway";
 import { HttpError, handle, json, readBody } from "@/lib/server";
 
 export const dynamic = "force-dynamic";
@@ -21,14 +22,15 @@ export const GET = handle(async (req: NextRequest) => {
 /** The token is returned once, here, and only its hash is stored. */
 export const POST = handle(async (req: NextRequest) => {
   const session = requireSession(req);
-  const body = await readBody<{ name?: unknown; kind?: unknown; scopes?: unknown; expires_days?: unknown }>(req);
+  const body = await readBody<{ name?: unknown; kind?: unknown; scopes?: unknown; expires_days?: unknown; models?: unknown }>(req);
   const kind = String(body.kind ?? "api");
   if (!["api", "display", "gateway"].includes(kind)) throw new HttpError(400, "kind must be api or gateway");
   const { token, credential } = createCredential({
     kind: kind as Credential["kind"], user: session.id, role: session.role,
     name: body.name, scopes: body.scopes ?? (kind === "gateway" ? ["gateway:invoke"] : ["api:read"]), expiresDays: body.expires_days,
+    models: checkModels(body.models),
   });
   const exp = credential.expires ? `, expires ${new Date(credential.expires * 1000).toISOString().slice(0, 10)}` : ", no expiry";
-  audit(req, { action: "token.create", target: credential.name, detail: `${credential.kind} token ${credential.id}, ${credential.scopes.join(" ")}${exp}` });
+  audit(req, { action: "token.create", target: credential.name, detail: `${credential.kind} token ${credential.id}, ${credential.scopes.join(" ")}${exp}${credential.models ? `, only ${credential.models.join(", ")}` : ""}` });
   return json({ ...tokenInfo(credential), token }, 201);
 });
