@@ -1,3 +1,9 @@
+## [0.11.0-dev.4](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.3...v0.11.0-dev.4) (2026-12-17)
+
+### Features
+
+* **dashboard:** count gateway usage per key, and limit keys to models ([#226](https://github.com/SplendidChip758/llama-paddock/issues/226)) ([ea95fbb](https://github.com/SplendidChip758/llama-paddock/commit/ea95fbb2e8f682ab3df429f37918bb815bb82352)), closes [#26](https://github.com/SplendidChip758/llama-paddock/issues/26)
+
 ## [0.11.0-dev.3](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.2...v0.11.0-dev.3) (2026-12-15)
 
 ### Features
