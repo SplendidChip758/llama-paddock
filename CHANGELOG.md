@@ -1,3 +1,9 @@
+## [0.11.0-dev.5](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.4...v0.11.0-dev.5) (2026-12-17)
+
+### Features
+
+* **dashboard:** add gateway host groups, routing rules and key limits ([#227](https://github.com/SplendidChip758/llama-paddock/issues/227)) ([bf94d6d](https://github.com/SplendidChip758/llama-paddock/commit/bf94d6def7a7ab70d7101b31f14cf9dd262b8d6f)), closes [#25](https://github.com/SplendidChip758/llama-paddock/issues/25)
+
 ## [0.11.0-dev.4](https://github.com/SplendidChip758/llama-paddock/compare/v0.11.0-dev.3...v0.11.0-dev.4) (2026-12-17)
 
 ### Features
