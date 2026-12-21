@@ -5,7 +5,7 @@ import fs from "node:fs";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { dataDir, dataFile } from "./store";
 import type {
-  AgentRequest, AlertKind, FitMeasurement, AlertSilence, AuditEntry, AlertTransition, BenchConditions, BenchRun, BenchSpec, GatewayAttempt, GatewayRequest, GatewayUsage, HistoryPoint, HostEvent, JobInfo, JobState,
+  AgentRequest, AlertKind, FitMeasurement, AlertSilence, AuditEntry, AlertTransition, BenchConditions, BenchRun, BenchSpec, FeedbackOutcome, GatewayAttempt, GatewayRequest, GatewayUsage, HistoryPoint, HostEvent, JobInfo, JobState,
   RequestCount,
 } from "./types";
 
@@ -129,6 +129,14 @@ const MIGRATIONS: string[] = [
   ALTER TABLE gateway_requests ADD COLUMN key_name TEXT;
   ALTER TABLE gateway_requests ADD COLUMN prompt_tokens INTEGER;
   ALTER TABLE gateway_requests ADD COLUMN completion_tokens INTEGER;
+  `,
+  `
+  -- request_id: the X-Request-Id the app got, null before this version. feedback: what the app said became of the answer
+  -- (FeedbackOutcome), the latest one; feedback_t: when it said so.
+  ALTER TABLE gateway_requests ADD COLUMN request_id TEXT;
+  ALTER TABLE gateway_requests ADD COLUMN feedback TEXT;
+  ALTER TABLE gateway_requests ADD COLUMN feedback_t REAL;
+  CREATE INDEX gateway_requests_request_id ON gateway_requests (request_id);
   `,
 ];
 
@@ -734,12 +742,18 @@ export function modelSizes(digest: string): FitMeasurement[] {
 }
 
 // ============================================================================ gateway request log
-export function insertGatewayRequest(r: Omit<GatewayRequest, "id">) {
+export function insertGatewayRequest(r: Omit<GatewayRequest, "id" | "feedback" | "feedback_t">) {
   db().prepare(`INSERT INTO gateway_requests
-    (t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms, key_id, key_name, prompt_tokens, completion_tokens)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    (t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms, key_id, key_name, prompt_tokens, completion_tokens, request_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(r.t, r.path, r.asked, r.model, r.status, r.outcome, r.candidates, JSON.stringify(r.attempts), r.first_ms, r.duration_ms,
-      r.key_id, r.key_name, r.prompt_tokens, r.completion_tokens);
+      r.key_id, r.key_name, r.prompt_tokens, r.completion_tokens, r.request_id);
+}
+
+/** Keep an app's feedback on a request of this key (null: one made without a key), in place of any earlier; false when it has no such request. */
+export function setGatewayFeedback(requestId: string, key: string | null, outcome: FeedbackOutcome, t: number): boolean {
+  return Number(db().prepare("UPDATE gateway_requests SET feedback = ?, feedback_t = ? WHERE request_id = ? AND key_id IS ?")
+    .run(outcome, t, requestId, key).changes) > 0;
 }
 
 /** Newest first; `before` is the id to continue from, `key` a gateway key's id. */

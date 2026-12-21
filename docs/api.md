@@ -77,6 +77,9 @@ The OpenAI-compatible `/v1` endpoints are described on their own page: [Gateway]
 | POST | `/v1/chat/completions` | Forwarded to a host that has `model`; the answer's `X-Paddock-Host` header names the host |
 | POST | `/v1/completions` | The same |
 | POST | `/v1/embeddings` | The same |
+| POST | `/v1/feedback` | `{request_id, outcome}`: [what became of an answer](gateway.md#request-ids-and-feedback), from the key that made the request. `outcome` is `accepted`, `rejected`, `tests_passed` or `retried` → the same two fields. 404 for a request that isn't the key's, 409 while it's running |
+
+Every answer has an `X-Request-Id` header, errors included.
 
 The gateway's aliases, routing, model list, usage and request log, for the **Gateway** page. Sessions and API tokens only; gateway keys get 403.
 
@@ -87,7 +90,7 @@ The gateway's aliases, routing, model list, usage and request log, for the **Gat
 | GET | `/api/gateway/routing` | [Host groups and rules](gateway.md#host-groups-and-rules): `{groups, rules}`, each group `{name, hosts}` with host ids, each rule `{match, groups, others}` |
 | PUT | `/api/gateway/routing` | `{groups, rules}` replaces them all (admins): up to 50 groups and 200 rules. 400 with the reason for a bad one, 409 when a key is limited to a group that would go. Logged as `gateway.routing` |
 | GET | `/api/gateway/models` | `{models}`: each model on a reachable host, `{id, created, hosts}`, with `hosts` as `{id, name, loaded}` |
-| GET | `/api/gateway/requests` | The [request log](gateway.md#request-log), newest first: `{requests, next}`. `?limit=` 1 to 500 (default 50), `?before=<id>` for older ones, `?key=<key id>` for one key's; `next` is the id to pass, or null at the end. Each is `{id, t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms, key_id, key_name, prompt_tokens, completion_tokens}`: `outcome` is `ok`, `failed`, `interrupted` (cut off mid-answer) or `cancelled` (the app hung up), `candidates` is how many hosts had the model, and `attempts` lists the hosts tried as `{host, name, reason, group, error}`, with `group` only when a rule led there and `reason` as `loaded`, `fits`, `loaded-busy` or `not-loaded`. The key is null with the login off, and the tokens are null when Ollama gave no count |
+| GET | `/api/gateway/requests` | The [request log](gateway.md#request-log), newest first: `{requests, next}`. `?limit=` 1 to 500 (default 50), `?before=<id>` for older ones, `?key=<key id>` for one key's; `next` is the id to pass, or null at the end. Each is `{id, t, path, asked, model, status, outcome, candidates, attempts, first_ms, duration_ms, key_id, key_name, prompt_tokens, completion_tokens, request_id, feedback, feedback_t}`: `outcome` is `ok`, `failed`, `interrupted` (cut off mid-answer) or `cancelled` (the app hung up), `candidates` is how many hosts had the model, and `attempts` lists the hosts tried as `{host, name, reason, group, error}`, with `group` only when a rule led there and `reason` as `loaded`, `fits`, `loaded-busy` or `not-loaded`. The key is null with the login off, and the tokens are null when Ollama gave no count. `request_id` is the `X-Request-Id` the app got, null for requests from before version 0.11; `feedback` is the latest outcome the app sent and `feedback_t` when, both null without any |
 | GET | `/api/gateway/usage` | [Usage by key](gateway.md#usage-by-key): `?range=` `24h` (default), `7d` or `30d` → `{range, keys}`, the busiest first, each `{key_id, key_name, revoked, requests, errors, prompt_tokens, completion_tokens, last}`. `key_id` is null for requests without a key |
 
 ## Users

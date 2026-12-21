@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, copyText, fmtMs, fmtNum } from "@/lib/format";
-import type { Alias, FleetModel, GatewayReason, GatewayRequest, GatewayUsage } from "@/lib/types";
+import type { Alias, FeedbackOutcome, FleetModel, GatewayReason, GatewayRequest, GatewayUsage } from "@/lib/types";
 import { whenText } from "./AlertBits";
 import { GatewayRouting } from "./GatewayRouting";
 import { usePaddock } from "./PaddockProvider";
@@ -229,6 +229,13 @@ const REASONS: Record<GatewayReason, string> = {
   "not-loaded": "model not loaded",
 };
 
+const FEEDBACK: Record<FeedbackOutcome, { text: string; cls: string }> = {
+  accepted: { text: "accepted", cls: "ok" },
+  rejected: { text: "rejected", cls: "bad" },
+  tests_passed: { text: "tests passed", cls: "ok" },
+  retried: { text: "retried", cls: "warn" },
+};
+
 const result = (r: GatewayRequest) =>
   r.outcome === "cancelled" ? { text: "stopped by the app", cls: "" }
     : r.outcome === "interrupted" ? { text: "cut off", cls: "bad" }
@@ -348,7 +355,7 @@ function RequestLog({ only, onClear }: { only: KeyRef | null; onClear: () => voi
         {only && <button className="btn sm" onClick={onClear}>Only {only.name} ✕</button>}
       </div>
       <div className="hint" style={{ marginBottom: 12 }}>
-        Which host got each request, and why. Prompts and answers aren&apos;t kept.
+        Which host got each request, and why, with what the app said became of the answer. Prompts and answers aren&apos;t kept.
       </div>
       {error && <div className="notice bad">{error}</div>}
       {rows === null ? (
@@ -359,7 +366,7 @@ function RequestLog({ only, onClear }: { only: KeyRef | null; onClear: () => voi
         <div className="tablewrap">
           <table>
             <thead>
-              <tr><th>Time</th><th>Key</th><th>Model</th><th>Host</th><th>Result</th><th className="num">Tokens</th><th className="num">First response</th><th className="num">Total</th></tr>
+              <tr><th>Time</th><th>Key</th><th>Model</th><th>Host</th><th>Result</th><th>Feedback</th><th className="num">Tokens</th><th className="num">First response</th><th className="num">Total</th></tr>
             </thead>
             <tbody>
               {rows.map((r) => {
@@ -368,7 +375,10 @@ function RequestLog({ only, onClear }: { only: KeyRef | null; onClear: () => voi
                   <tr key={r.id}>
                     <td className="mono" title={new Date(r.t * 1000).toLocaleString()}>{whenText(r.t)}</td>
                     <td>{r.key_name ?? <span className="faint">–</span>}</td>
-                    <td className="mono" title={r.path}>{r.asked === r.model ? r.model : `${r.asked} → ${r.model}`}</td>
+                    <td className="mono" title={r.path}>
+                      {r.asked === r.model ? r.model : `${r.asked} → ${r.model}`}
+                      {r.request_id && <div className="faint">{r.request_id}</div>}
+                    </td>
                     <td>
                       {r.attempts.length === 0 ? <span className="faint">{r.status === 403 ? "this key can't use it" : r.status === 429 ? "over the key's limit" : "no host available"}</span> : r.attempts.map((a, i) => (
                         <div key={i}>
@@ -378,11 +388,15 @@ function RequestLog({ only, onClear }: { only: KeyRef | null; onClear: () => voi
                       ))}
                     </td>
                     <td><span className={`chip ${res.cls}`}>{res.text}</span></td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      {r.feedback === null ? <span className="faint">–</span>
+                        : <span className={`chip ${FEEDBACK[r.feedback].cls}`} title={`The app said so ${whenText(r.feedback_t!)}`}>{FEEDBACK[r.feedback].text}</span>}
+                    </td>
                     <td className="num" title={r.prompt_tokens === null ? undefined : `${fmtNum(r.prompt_tokens)} in the prompt, ${fmtNum(r.completion_tokens ?? 0)} in the answer`}>
                       {r.prompt_tokens === null ? "–" : fmtNum(r.prompt_tokens + (r.completion_tokens ?? 0))}
                     </td>
                     <td className="num">{r.first_ms === null ? "–" : fmtMs(r.first_ms)}</td>
-                    <td className="num">{fmtMs(r.duration_ms)}</td>
+                    <td className="num" style={{ whiteSpace: "nowrap" }}>{fmtMs(r.duration_ms)}</td>
                   </tr>
                 );
               })}

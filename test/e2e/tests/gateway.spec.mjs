@@ -57,6 +57,16 @@ test("the Gateway page lists a request with the host it went to", async ({ page,
     await expect(row.locator(".chip.ok")).toHaveText("200");
     await expect(row).toContainText("e2e-gateway-log");
 
+    // what the app says became of the answer shows up next to it (#163)
+    const requestId = r.headers.get("x-request-id");
+    await expect(row).toContainText(requestId);
+    const sent = await fetch(new URL("/v1/feedback", page.url()), {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: requestId, outcome: "tests_passed" }),
+    });
+    expect(sent.status).toBe(200);
+    await expect(row).toContainText("tests passed");
+
     // and the key's usage, which leads to its requests
     const usage = page.locator(".card").filter({ has: page.getByRole("heading", { name: "Usage by key" }) });
     await usage.getByRole("row").filter({ hasText: "e2e-gateway-log" }).getByRole("button", { name: "Show requests" }).click();

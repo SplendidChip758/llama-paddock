@@ -1089,6 +1089,10 @@ export type GatewayReason = "loaded" | "fits" | "loaded-busy" | "not-loaded";
 /** ok · failed: an error answer, the host's or the gateway's · interrupted: cut off mid-answer · cancelled: the app hung up */
 export type GatewayOutcome = "ok" | "failed" | "interrupted" | "cancelled";
 
+/** What an app said became of an answer (POST /v1/feedback). */
+export const FEEDBACK_OUTCOMES = ["accepted", "rejected", "tests_passed", "retried"] as const;
+export type FeedbackOutcome = (typeof FEEDBACK_OUTCOMES)[number];
+
 /** One host a gateway request was sent to. */
 export interface GatewayAttempt {
   host: string;
@@ -1104,6 +1108,8 @@ export interface GatewayAttempt {
 /** A request in the gateway's log. The last attempt is the host that answered, if any did. */
 export interface GatewayRequest {
   id: number;
+  /** the X-Request-Id the app got; null for requests logged before there were any */
+  request_id: string | null;
   /** when it arrived, unix seconds */
   t: number;
   path: string;
@@ -1125,6 +1131,9 @@ export interface GatewayRequest {
   /** as Ollama counted them; null when the answer didn't finish or didn't say */
   prompt_tokens: number | null;
   completion_tokens: number | null;
+  /** the app's latest feedback and when it came, unix seconds; null without any */
+  feedback: FeedbackOutcome | null;
+  feedback_t: number | null;
 }
 
 /** What one gateway key did over a range. */

@@ -1,13 +1,15 @@
 import "server-only";
 import { authEnabled, bearerToken } from "./auth";
 import { findByToken, listCredentials, type Credential } from "./credentials";
-import { insertGatewayRequest } from "./db";
+import { insertGatewayRequest, setGatewayFeedback } from "./db";
 import { HttpError } from "./http-error";
+import { REQUEST_ID_HEADER, newRequestId } from "./request-id";
 import { getState, ollama, ollamaHeaders, paddock } from "./server";
 import { saveFailed, saved } from "./storage";
 import { readJson, writeJson } from "./store";
+import { FEEDBACK_OUTCOMES } from "./types";
 import type {
-  Alias, FleetModel, GatewayAttempt, GatewayOutcome, GatewayReason, GatewayRequest, GatewayRouting, HostGroup, KeyLimits, RoutingRule, TagModel,
+  Alias, FeedbackOutcome, FleetModel, GatewayAttempt, GatewayOutcome, GatewayReason, GatewayRequest, GatewayRouting, HostGroup, KeyLimits, RoutingRule, TagModel,
 } from "./types";
 
 // The OpenAI-compatible gateway (#22): /v1 on the dashboard, forwarded to Ollama's own /v1 endpoints
@@ -33,23 +35,33 @@ class GatewayError extends Error {
   }
 }
 
-/** Route bodies for /v1: errors come back in OpenAI's shape rather than the dashboard's `{ detail }`. */
-export function gatewayHandle<A extends unknown[]>(fn: (...args: A) => Promise<Response>) {
-  return async (...args: A): Promise<Response> => {
-    try {
-      return await fn(...args);
-    } catch (e) {
-      if (e instanceof GatewayError) {
-        const r = gatewayError(e.status, e.message, e.code);
-        if (e.retryAfter !== null) r.headers.set("Retry-After", String(e.retryAfter));
-        return r;
-      }
-      if (e instanceof HttpError) return gatewayError(e.status, e.message);
-      if ((e as Error)?.name === "AbortError") return gatewayError(499, "the client went away");
-      console.error("[llama-paddock] gateway:", e);
-      return gatewayError(500, "internal error");
-    }
+/** Each request's ID (#163), given out by gatewayHandle() before its route runs. */
+const requestIds = new WeakMap<Request, string>();
+
+/**
+ * Route bodies for /v1: errors come back in OpenAI's shape rather than the dashboard's `{ detail }`, and
+ * every answer, errors included, carries its request's ID.
+ */
+export function gatewayHandle<A extends unknown[]>(fn: (req: Request, ...args: A) => Promise<Response>) {
+  return async (req: Request, ...args: A): Promise<Response> => {
+    const id = newRequestId();
+    requestIds.set(req, id);
+    const r = await fn(req, ...args).catch(errorAnswer);
+    r.headers.set(REQUEST_ID_HEADER, id);
+    return r;
   };
+}
+
+function errorAnswer(e: unknown): Response {
+  if (e instanceof GatewayError) {
+    const r = gatewayError(e.status, e.message, e.code);
+    if (e.retryAfter !== null) r.headers.set("Retry-After", String(e.retryAfter));
+    return r;
+  }
+  if (e instanceof HttpError) return gatewayError(e.status, e.message);
+  if ((e as Error)?.name === "AbortError") return gatewayError(499, "the client went away");
+  console.error("[llama-paddock] gateway:", e);
+  return gatewayError(500, "internal error");
 }
 
 // ============================================================================ installed models
@@ -71,12 +83,19 @@ interface KeyUse {
   started: number[];
 }
 
-const g = globalThis as unknown as {
-  __paddockGateway?: { tags: Map<string, Tags>; inflight: Map<string, number>; failed: Map<string, number>; keys: Map<string, KeyUse> };
-};
+interface GatewayState {
+  tags: Map<string, Tags>;
+  inflight: Map<string, number>;
+  failed: Map<string, number>;
+  keys: Map<string, KeyUse>;
+  /** requests that aren't in the log yet, by request ID, with their key's ID */
+  open: Map<string, string | null>;
+}
+
+const g = globalThis as unknown as { __paddockGateway?: GatewayState };
 
 function gw() {
-  g.__paddockGateway ??= { tags: new Map(), inflight: new Map(), failed: new Map(), keys: new Map() };
+  g.__paddockGateway ??= { tags: new Map(), inflight: new Map(), failed: new Map(), keys: new Map(), open: new Map() };
   return g.__paddockGateway;
 }
 
@@ -505,13 +524,35 @@ class UsageReader {
 
 // ============================================================================ request log (#24)
 /** Keep one request in paddock.db: names, times and the routing decision, never the prompt, the answer or an error's text. */
-function logRequest(r: Omit<GatewayRequest, "id">) {
+function logRequest(r: Omit<GatewayRequest, "id" | "feedback" | "feedback_t">) {
   try {
     insertGatewayRequest(r);
     saved("gateway");
   } catch (e) {
     saveFailed("gateway", e);
   }
+}
+
+// ============================================================================ feedback (#163)
+/**
+ * Keep what became of an answer with its request. Only the key that made the request may say, and any other
+ * is told the same as for an ID that doesn't exist. An outcome is one of a fixed list, and other fields are
+ * refused rather than dropped, so nobody sends prompts or comments believing they're kept.
+ */
+export async function feedback(req: Request): Promise<{ request_id: string; outcome: FeedbackOutcome }> {
+  const { body } = await readJsonBody(req);
+  const { request_id: id, outcome, ...rest } = body;
+  if (typeof id !== "string" || !id) throw new GatewayError(400, `"request_id" is required: the X-Request-Id of the answer`);
+  const known = FEEDBACK_OUTCOMES.find((o) => o === outcome);
+  if (!known) throw new GatewayError(400, `"outcome" must be one of ${FEEDBACK_OUTCOMES.join(", ")}`);
+  if (Object.keys(rest).length) throw new GatewayError(400, `only "request_id" and "outcome" are accepted`);
+  const key = keyOf(req)?.id ?? null;
+  if (!setGatewayFeedback(id, key, known, Date.now() / 1000)) {
+    // logged when it ends; client libraries try again after a 409
+    if (gw().open.has(id) && gw().open.get(id) === key) throw new GatewayError(409, "this request is still running: send feedback when it ends", "request_running");
+    throw new GatewayError(404, "this key has no request with that ID in the log", "request_not_found");
+  }
+  return { request_id: id, outcome: known };
 }
 
 // ============================================================================ forwarding
@@ -618,6 +659,8 @@ export async function forward(req: Request, path: string): Promise<Response> {
     : sent;
 
   const started = Date.now();
+  const requestId = requestIds.get(req)!;
+  gw().open.set(requestId, key?.id ?? null);
   const tried = new Set<string>();
   const attempts: GatewayAttempt[] = [];
   let candidates = 0;
@@ -632,11 +675,13 @@ export async function forward(req: Request, path: string): Promise<Response> {
     leave();
     const tokens = usage?.counts();
     logRequest({
+      request_id: requestId,
       // names come from the app: cut, so a bad one can't fill the database
       t: started / 1000, path: `/v1/${path}`, asked: asked.slice(0, 200), model: fullName(model).slice(0, 200), status, outcome, candidates, attempts,
       first_ms: firstMs, duration_ms: Date.now() - started,
       key_id: key?.id ?? null, key_name: key?.name ?? null, prompt_tokens: tokens?.prompt ?? null, completion_tokens: tokens?.completion ?? null,
     });
+    gw().open.delete(requestId);
   };
 
   if (!mayUse(key, alias?.name ?? null, model)) {

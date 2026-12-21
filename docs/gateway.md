@@ -2,7 +2,7 @@
 
 The dashboard serves an OpenAI-compatible API at `/v1`. Apps that talk to OpenAI, such as Open WebUI, Continue, LangChain or the OpenAI client libraries, can use your whole fleet through one URL and one key. The dashboard sends each request to an Ollama host that has the model, and passes the answer back as it arrives.
 
-The gateway is new and still growing: request IDs, service classes and other providers follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
+The gateway is new and still growing: service classes and other providers follow. See [M7 on the roadmap](../ROADMAP.md#m7-routing-gateway--10).
 
 ## Getting a key
 
@@ -92,10 +92,40 @@ Groups and rules are recorded in the audit log as `gateway.routing`, and travel 
 | POST | `/v1/chat/completions` | Chat, streamed with `"stream": true` |
 | POST | `/v1/completions` | Text completion |
 | POST | `/v1/embeddings` | Embeddings |
+| POST | `/v1/feedback` | [What became of an answer](#request-ids-and-feedback). Not part of OpenAI's API |
 
 The request goes to Ollama's own [OpenAI-compatible endpoint](https://github.com/ollama/ollama/blob/main/docs/openai.md) on the chosen host, as the app sent it, except that an alias is replaced by its model and a streamed request also asks for its [token counts](#usage-by-key). Whatever Ollama supports there, such as tools, JSON output or images, works through the gateway, and what it doesn't support doesn't. Streamed answers are passed on chunk by chunk as server-sent events. When the app closes the connection, the dashboard stops the request on the host.
 
 Each answer has an `X-Paddock-Host` header with the ID of the host that answered.
+
+## Request IDs and feedback
+
+Every answer from these endpoints, errors included, has an `X-Request-Id` header, such as `req_3f9a1c5e7b2d4f6081a2b3c4`. It's the header OpenAI uses, so its client libraries show it as `_request_id` and with their errors. The [request log](#request-log) lists the same ID. The gateway makes up every ID itself: one that the app sends is ignored.
+
+With that ID, an app can tell the gateway how the answer turned out. A 200 only says that a host answered, not that the answer was any good:
+
+```bash
+curl http://192.168.30.100:8080/v1/feedback \
+  -H "Authorization: Bearer paddock_…" \
+  -H "Content-Type: application/json" \
+  -d '{"request_id": "req_3f9a1c5e7b2d4f6081a2b3c4", "outcome": "accepted"}'
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `accepted` | The answer was used |
+| `rejected` | The answer wasn't good enough, or its tests failed |
+| `tests_passed` | The answer passed the app's own checks, such as a test run |
+| `retried` | The app asked again instead of using it |
+
+- Only the key that made the request can give feedback on it. Any other key gets 404, as for an ID that doesn't exist.
+- Send it once the answer has ended. Before that it gets 409, after which most client libraries try again.
+- Feedback sent again replaces the earlier one.
+- Only the two fields are accepted, and anything else gets 400: there is no place for comments, prompts or answers.
+- It doesn't count towards the key's [limits](#limiting-a-key).
+- It's kept with the request and deleted with it. Requests that aren't in the log can't have any.
+
+For now feedback is only shown in the request log and returned by [`/api/gateway/requests`](api.md#gateway). It doesn't change how a host is chosen.
 
 ## How a host is chosen
 
@@ -132,7 +162,7 @@ Tokens are counted by Ollama. An answer that was cut off or stopped early has no
 
 ## Request log
 
-The **Gateway** page lists the latest requests: the key, the model, each host it was sent to and why, what went wrong there, the result, the tokens and the time taken. **Show requests** next to a key lists only its requests. It's also at [`/api/gateway/requests`](api.md#gateway). Prompts and answers aren't kept, and of a key only its name and ID. Requests are deleted after [`history_retention_days`](configuration.md). Requests refused before a host is looked for, such as one with a bad key or an invalid body, aren't listed.
+The **Gateway** page lists the latest requests: the key, the model, each host it was sent to and why, what went wrong there, the result, the app's [feedback](#request-ids-and-feedback), the tokens and the time taken, with the request's ID. **Show requests** next to a key lists only its requests. It's also at [`/api/gateway/requests`](api.md#gateway). Prompts and answers aren't kept, and of a key only its name and ID. Requests are deleted after [`history_retention_days`](configuration.md). Requests refused before a host is looked for, such as one with a bad key or an invalid body, aren't listed.
 
 ## Errors
 
@@ -144,10 +174,11 @@ Errors use OpenAI's shape, which client libraries show as the message:
 
 | Status | When |
 |---|---|
-| 400 | The body isn't a JSON object, or has no `model` |
+| 400 | The body isn't a JSON object, or has no `model`. For feedback: a field is missing, unknown or has another value |
 | 401 | No key, or an unknown, revoked or expired one (`code: "bad_token"` or `"missing_key"`) |
 | 403 | The key isn't a gateway key, it's limited to other models (`code: "model_not_allowed"`), or a browser sent the request from another site |
-| 404 | No reachable host has the model, or only hosts that a rule or the key's host groups don't allow (`code: "model_not_found"`) |
+| 404 | No reachable host has the model, or only hosts that a rule or the key's host groups don't allow (`code: "model_not_found"`). For feedback: the key has no such request (`code: "request_not_found"`) |
+| 409 | Feedback on a request that is still running (`code: "request_running"`) |
 | 413 | The body is over 32 MB |
 | 415 | The body isn't sent as `application/json` |
 | 429 | The key is over its [limit](#limiting-a-key) (`code: "rate_limit_exceeded"` or `"concurrency_limit_exceeded"`), or too many failed keys came from one address: wait as `Retry-After` says |

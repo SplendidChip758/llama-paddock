@@ -4,6 +4,7 @@ import {
   trustedProxies, verifyToken, type Session,
 } from "./lib/auth";
 import type { Scope } from "./lib/credentials";
+import { REQUEST_ID_HEADER, newRequestId } from "./lib/request-id";
 import { noteServed } from "./lib/served";
 
 const AUTH_PAGES = ["/login", "/change-password"];
@@ -70,10 +71,14 @@ const GATEWAY_ERROR_TYPES: Record<number, string> = { 401: "authentication_error
 
 /** A refusal from here, as `{ detail, code }` on /api and as OpenAI's `{ error }` on /v1. */
 function refuse(req: NextRequest, status: number, detail: string, code: string, extra: Record<string, unknown> = {}, headers?: HeadersInit) {
-  const body = isGateway(decodedPath(req.nextUrl.pathname))
+  const gateway = isGateway(decodedPath(req.nextUrl.pathname));
+  const body = gateway
     ? { error: { message: detail, type: GATEWAY_ERROR_TYPES[status] ?? "invalid_request_error", param: null, code } }
     : { detail, code, ...extra };
-  return NextResponse.json(body, { status, headers });
+  const r = NextResponse.json(body, { status, headers });
+  // every gateway answer has an ID; one that gets past here has it from gatewayHandle()
+  if (gateway) r.headers.set(REQUEST_ID_HEADER, newRequestId());
+  return r;
 }
 
 const unauthorized = (req: NextRequest, detail: string, code: string) =>
